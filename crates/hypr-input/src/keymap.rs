@@ -39,6 +39,105 @@ pub fn key_name(text: &str, evdev_code: u32) -> Result<String> {
         .map_or_else(String::new, |s| xkb::keysym_get_name(*s)))
 }
 
+/// The highest evdev key or button code (`KEY_MAX`).
+pub const KEY_MAX: u32 = 0x2ff;
+
+/// A set of evdev key or button codes up to [`KEY_MAX`], as a bitmap:
+/// keeping one or looking a code up allocates nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeySet([u64; (KEY_MAX as usize + 1) / 64]);
+
+impl KeySet {
+    /// Add `code`. False when it was in the set already, or is no code.
+    pub fn insert(&mut self, code: u32) -> bool {
+        let new = code <= KEY_MAX && !self.contains(code);
+        if new {
+            self.0[code as usize / 64] |= 1 << (code % 64);
+        }
+        new
+    }
+
+    /// Take `code` out. False when it was not in the set.
+    pub fn remove(&mut self, code: u32) -> bool {
+        let found = self.contains(code);
+        if found {
+            self.0[code as usize / 64] &= !(1 << (code % 64));
+        }
+        found
+    }
+
+    pub fn contains(&self, code: u32) -> bool {
+        code <= KEY_MAX && self.0[code as usize / 64] & (1 << (code % 64)) != 0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0 == [0; (KEY_MAX as usize + 1) / 64]
+    }
+
+    /// The codes in the set, lowest first.
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..=KEY_MAX).filter(|code| self.contains(*code))
+    }
+}
+
+/// The keys that act as Super in the keymap `text`, or in the default `us`
+/// keymap when it is empty (as the input thread does): keys with a Super or
+/// Hyper symbol, and keys that set, latch or lock the Super (Mod4)
+/// modifier, in any layout and on any level. Options such as `caps:super`
+/// or `altwin:swap_alt_win` move Super onto other keys. Worked out once per
+/// keymap, so that asking about a key press costs a bit test.
+pub fn super_keys(text: &str) -> Result<KeySet> {
+    use xkb::keysyms::{KEY_Hyper_L, KEY_Hyper_R, KEY_Super_L, KEY_Super_R};
+    let keymap = if text.is_empty() {
+        KeyState::default_us()?.keymap
+    } else {
+        KeyState::from_text(text)?.keymap
+    };
+    let logo = keymap.mod_get_index(xkb::MOD_NAME_LOGO);
+    let logo = (logo != xkb::MOD_INVALID).then(|| 1 << logo);
+    let mut keys = KeySet::default();
+    keymap.key_for_each(|keymap, key| {
+        let found = (0..keymap.num_layouts_for_key(key)).any(|layout| {
+            (0..keymap.num_levels_for_key(key, layout)).any(|level| {
+                let named = keymap
+                    .key_get_syms_by_level(key, layout, level)
+                    .iter()
+                    .any(|sym| {
+                        [KEY_Super_L, KEY_Super_R, KEY_Hyper_L, KEY_Hyper_R].contains(&sym.raw())
+                    });
+                named || logo.is_some_and(|logo| turns_on(keymap, key, layout, level, logo))
+            })
+        });
+        if let (true, Some(code)) = (found, key.raw().checked_sub(8)) {
+            keys.insert(code);
+        }
+    });
+    Ok(keys)
+}
+
+/// Whether pressing `key` on `level` of `layout` turns the modifier `wanted`
+/// on.
+fn turns_on(
+    keymap: &xkb::Keymap,
+    key: xkb::Keycode,
+    layout: xkb::LayoutIndex,
+    level: xkb::LevelIndex,
+    wanted: xkb::ModMask,
+) -> bool {
+    // The modifiers that put the key on this level; any one set will do,
+    // without the wanted modifier in it.
+    let mut held = [0; 16];
+    let n = keymap.key_get_mods_for_level(key, layout, level, &mut held);
+    let Some(held) = held[..n].iter().find(|held| *held & wanted == 0) else {
+        return false;
+    };
+    let mut state = xkb::State::new(keymap);
+    state.update_mask(*held, 0, 0, 0, 0, layout);
+    state.update_key(key, xkb::KeyDirection::Down);
+    // Effective, so a key that latches or locks the modifier counts too.
+    state.serialize_mods(xkb::STATE_MODS_EFFECTIVE) & wanted != 0
+}
+
 /// Tracks modifier state for the virtual keyboard from raw key events.
 pub struct KeyState {
     pub keymap: xkb::Keymap,
@@ -168,6 +267,82 @@ mod tests {
         .unwrap();
         assert!(text.contains("xkb_keymap"));
         assert!(text.contains("xkb_symbols"));
+    }
+
+    #[test]
+    fn a_key_set_holds_evdev_codes_only() {
+        let mut set = KeySet::default();
+        assert!(set.is_empty());
+        assert!(set.insert(0) && set.insert(125) && set.insert(KEY_MAX));
+        assert!(!set.insert(125), "already there");
+        assert!(!set.insert(KEY_MAX + 1) && !set.insert(u32::MAX));
+        assert!(set.contains(125) && !set.contains(126) && !set.contains(u32::MAX));
+        assert_eq!(set.iter().collect::<Vec<_>>(), [0, 125, KEY_MAX]);
+        assert!(set.remove(125) && !set.remove(125) && !set.remove(u32::MAX));
+        assert!(set.remove(0) && set.remove(KEY_MAX));
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn super_follows_the_keymap_options() {
+        const KEY_LEFTALT: u32 = 56;
+        const KEY_CAPSLOCK: u32 = 58;
+        const KEY_LEFTMETA: u32 = 125;
+        const KEY_RIGHTMETA: u32 = 126;
+        let with = |options: &str| {
+            let text = keymap_from_names(&KeymapNames {
+                layout: "us".into(),
+                options: Some(options.into()),
+                ..Default::default()
+            })
+            .unwrap();
+            super_keys(&text).unwrap()
+        };
+        let us = super_keys("").unwrap();
+        assert!(us.contains(KEY_LEFTMETA) && us.contains(KEY_RIGHTMETA));
+        assert!(!us.contains(KEY_CAPSLOCK) && !us.contains(KEY_LEFTALT));
+        assert!(with("caps:super").contains(KEY_CAPSLOCK));
+        let swapped = with("altwin:swap_alt_win");
+        assert!(swapped.contains(KEY_LEFTALT));
+        assert!(!swapped.contains(KEY_LEFTMETA));
+    }
+
+    #[test]
+    fn a_key_that_is_super_on_another_level_or_layout_counts() {
+        const KEY_A: u32 = 30;
+        const KEY_CAPSLOCK: u32 = 58;
+        let us = keymap_from_names(&KeymapNames {
+            layout: "us,de".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        // Replace one key's definition in the compiled keymap.
+        let with = |key: &str, definition: &str| {
+            let start = us.find(&format!("key {key}")).unwrap();
+            let end = start + us[start..].find("};").unwrap() + 2;
+            let text = format!(
+                "{}key {key} {{ {definition} }};{}",
+                &us[..start],
+                &us[end..]
+            );
+            super_keys(&text).unwrap()
+        };
+        // With Shift only, under a symbol that does not name Super.
+        let shifted = with(
+            "<CAPS>",
+            "type= \"TWO_LEVEL\", symbols[Group1]= [ Caps_Lock, VoidSymbol ], \
+             actions[Group1]= [ LockMods(modifiers=Lock), SetMods(modifiers=Mod4) ]",
+        );
+        assert!(shifted.contains(KEY_CAPSLOCK));
+        // In the second layout only, and by latching.
+        let second = with(
+            "<AC01>",
+            "type= \"ONE_LEVEL\", symbols[Group1]= [ a ], symbols[Group2]= [ VoidSymbol ], \
+             actions[Group1]= [ NoAction() ], actions[Group2]= [ LatchMods(modifiers=Mod4) ]",
+        );
+        assert!(second.contains(KEY_A));
+        assert!(!second.contains(KEY_CAPSLOCK));
+        assert!(!super_keys(&us).unwrap().contains(KEY_A));
     }
 
     #[test]

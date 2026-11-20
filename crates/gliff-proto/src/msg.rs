@@ -34,7 +34,10 @@ pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[];
+pub const FEATURES: &[&str] = &[FEATURE_SESSION_LOCKED];
+
+/// The peer understands [`ServerMsg::SessionLocked`].
+pub const FEATURE_SESSION_LOCKED: &str = "session-locked";
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
@@ -46,6 +49,17 @@ pub fn features() -> Vec<String> {
 pub const ERROR_VERSION: u16 = 1;
 pub const ERROR_NO_CHROMA: u16 = 2;
 pub const ERROR_NO_CODEC: u16 = 3;
+// Code 4 is left for a change already proposed upstream.
+/// The window a `--window` session serves closed, or the address names no
+/// open window, or not the window the client was shown before. Asking again
+/// will not bring it back.
+pub const ERROR_NO_WINDOW: u16 = 5;
+/// The server's Hyprland does not name its windows, so `--window` cannot
+/// work there.
+pub const ERROR_NO_WINDOW_IDS: u16 = 6;
+/// The server's compositor lacks the protocols to capture one window, so
+/// `--window` cannot work there.
+pub const ERROR_NO_WINDOW_CAPTURE: u16 = 7;
 /// The server could not start the session: no Hyprland instance, no such
 /// output, or the video, capture or input pipeline failed to start. It is
 /// outside the incompatible range, so a client may reconnect.
@@ -170,6 +184,16 @@ pub struct SessionInfo {
     pub headless: bool,
     #[n(1)]
     pub output: String,
+    /// The title of the one window the session serves (`--window`), or
+    /// `None` for a whole output.
+    #[n(2)]
+    pub window: Option<String>,
+    /// That window's stable id (`stableId` in `hyprctl clients`, which
+    /// prints the number in hexadecimal). A client that reconnects hands it
+    /// back, so the server can refuse a different window that got the same
+    /// address since.
+    #[n(3)]
+    pub window_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
@@ -462,6 +486,15 @@ pub enum ServerMsg {
         #[n(0)]
         t: u64,
     },
+    // Numbers 13 to 19 are left for changes already proposed upstream.
+    /// The remote session was locked or unlocked. Sent to a client listing
+    /// [`FEATURE_SESSION_LOCKED`], by a `--window` session, whose input
+    /// waits while the session is locked.
+    #[n(20)]
+    SessionLocked {
+        #[n(0)]
+        locked: bool,
+    },
 }
 
 impl ServerMsg {
@@ -682,6 +715,69 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    #[test]
+    fn a_missing_window_is_final() {
+        // Clients older than the code stop retrying too.
+        assert!(is_incompatible(ERROR_NO_WINDOW));
+        assert!(is_incompatible(ERROR_NO_WINDOW_IDS));
+        assert!(is_incompatible(ERROR_NO_WINDOW_CAPTURE));
+        assert!(!is_incompatible(ERROR_SETUP));
+    }
+
+    #[test]
+    fn session_locked_is_a_new_message() {
+        let msg = ServerMsg::SessionLocked { locked: true };
+        let bytes = minicbor::to_vec(&msg).unwrap();
+        assert_eq!(hex(&bytes), "821481f5");
+        assert_eq!(minicbor::decode::<ServerMsg>(&bytes).unwrap(), msg);
+    }
+
+    /// `SessionInfo` as it was before window sessions.
+    #[derive(Debug, PartialEq, Encode, Decode)]
+    struct OutputSessionInfo {
+        #[n(0)]
+        headless: bool,
+        #[n(1)]
+        output: String,
+    }
+
+    #[test]
+    fn session_window_fields_are_optional_on_the_wire() {
+        let old = OutputSessionInfo {
+            headless: false,
+            output: "DP-1".into(),
+        };
+        let output = SessionInfo {
+            headless: false,
+            output: "DP-1".into(),
+            window: None,
+            window_id: None,
+        };
+        // An output session is the bytes it always was, in both directions.
+        let old_bytes = minicbor::to_vec(&old).unwrap();
+        assert_eq!(hex(&old_bytes), "82f46444502d31");
+        assert_eq!(minicbor::to_vec(&output).unwrap(), old_bytes);
+        assert_eq!(minicbor::decode::<SessionInfo>(&old_bytes).unwrap(), output);
+        // A window session appends its fields, which an older client skips.
+        let window = SessionInfo {
+            window: Some("nvim".into()),
+            window_id: Some(0x18000010),
+            ..output.clone()
+        };
+        let bytes = minicbor::to_vec(&window).unwrap();
+        assert_eq!(hex(&bytes), "84f46444502d31646e76696d1a18000010");
+        assert_eq!(minicbor::decode::<SessionInfo>(&bytes).unwrap(), window);
+        assert_eq!(minicbor::decode::<OutputSessionInfo>(&bytes).unwrap(), old);
+        // A server from before the id sends the title alone.
+        let titled = SessionInfo {
+            window_id: None,
+            ..window
+        };
+        let bytes = minicbor::to_vec(&titled).unwrap();
+        assert_eq!(hex(&bytes), "83f46444502d31646e76696d");
+        assert_eq!(minicbor::decode::<SessionInfo>(&bytes).unwrap(), titled);
+    }
+
     /// These bytes are the protocol: a change here breaks peers from other
     /// builds, so it must follow the rules at the top of this file.
     #[test]
@@ -731,6 +827,8 @@ mod tests {
                     session: SessionInfo {
                         headless: true,
                         output: "o".into(),
+                        window: None,
+                        window_id: None,
                     },
                     outputs: vec![OutputInfo {
                         name: "o".into(),

@@ -762,6 +762,8 @@ dependencies = [
  "hypr-input",
  "hypr-ipc",
  "hypr-wl",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

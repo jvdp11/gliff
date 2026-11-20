@@ -78,6 +78,33 @@ A mirrored screen keeps its own size and is fitted into the window. A private
 screen follows the window as you resize it, and is removed when you
 disconnect.
 
+To show and control one remote window instead of a screen, give its address
+as `hyprctl clients` prints it on the remote:
+
+```
+ssh user@host hyprctl -i 0 clients   # find the window's address
+gliff --window 0x55fe7bfde8c0 user@host
+```
+
+`-i 0` asks the first Hyprland that `hyprctl instances` lists, the one
+running longest. With more than one running on the remote, gliff uses the
+newest, the last in that list: give `-i` its number instead.
+
+Both ends need a gliff that has `--window`: an older `gliff-server` exits
+on the flag it does not know.
+
+The window stays where it is on the remote: same workspace, monitor, size
+and tiling, during the session and after it. Clicks and keys are sent only
+while the window has focus and its workspace is shown, and clicks are aimed
+inside the window's rectangle; when it does not have focus, the first click
+or key focuses it, which shows its workspace on its monitor, and that focus
+stays after you disconnect. Super and the shortcuts made with it are not
+sent. The session ends when the window closes.
+
+Input is checked against focus, not against what is drawn: a floating
+window, a notification or a launcher that covers part of the window can get
+a click made there, and a launcher that takes the keyboard gets the keys.
+
 Every machine you connect to gets a tab in the title bar. Click a tab to
 connect to that machine, or to switch to it: each connection keeps running
 while you look at another, so switching is instant. Hover a tab for its

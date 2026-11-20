@@ -17,7 +17,14 @@ use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
+use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, QueueHandle};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::{
+    self as toplevel_handle, ExtForeignToplevelHandleV1,
+};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::{
+    self as toplevel_list, ExtForeignToplevelListV1,
+};
+use wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1;
 use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
 use wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1;
 use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_cursor_session_v1::{
@@ -181,6 +188,49 @@ fn shm_choice(
     shm_ring_format(cfg, dmabuf, &set.shm_formats)
 }
 
+/// What a window capture needs: the toplevel list, to find the window by
+/// its identifier, and the manager that makes it a capture source.
+struct Windows {
+    list: ExtForeignToplevelListV1,
+    source_mgr: ExtForeignToplevelImageCaptureSourceManagerV1,
+    /// The window's identifier, from [`CaptureConfig::toplevel`].
+    identifier: String,
+    /// The toplevels the list announced, with their identifiers once known,
+    /// until the window is found.
+    handles: Vec<(ExtForeignToplevelHandleV1, String)>,
+    /// The window's handle, once found.
+    target: Option<ExtForeignToplevelHandleV1>,
+}
+
+impl Windows {
+    /// Take the window's handle out of the list, which is then stopped and
+    /// every other handle destroyed: nothing else is needed from it.
+    fn take_target(&mut self) -> Option<ExtForeignToplevelHandleV1> {
+        let at = self
+            .handles
+            .iter()
+            .position(|(_, id)| *id == self.identifier)?;
+        let (target, _) = self.handles.swap_remove(at);
+        for (handle, _) in self.handles.drain(..) {
+            handle.destroy();
+        }
+        self.list.stop();
+        self.target = Some(target.clone());
+        Some(target)
+    }
+
+    fn destroy(self) {
+        for (handle, _) in self.handles {
+            handle.destroy();
+        }
+        if let Some(target) = self.target {
+            target.destroy();
+        }
+        self.source_mgr.destroy();
+        self.list.destroy();
+    }
+}
+
 struct State {
     cfg: CaptureConfig,
     sink: EventSink,
@@ -195,6 +245,8 @@ struct State {
     source_mgr: ExtOutputImageCaptureSourceManagerV1,
     copy_mgr: ExtImageCopyCaptureManagerV1,
     cmd_tx: Sender<Cmd>,
+    /// Bound only for a window capture.
+    windows: Option<Windows>,
 
     output: Option<(WlOutput, OutputInfo)>,
     source: Option<ExtImageCaptureSourceV1>,
@@ -240,7 +292,12 @@ pub fn spawn(
             // `run` reports the error through the sink itself; this send only
             // matters when it failed before signalling ready.
             if let Err(e) = run(cfg, &mut sink, tx2, rx, ready_tx.clone()) {
-                let _ = ready_tx.send(Err(Error::Capture(e.to_string())));
+                // The owner tells a missing window capture protocol apart.
+                let e = match e {
+                    Error::NoWindowCapture(global) => Error::NoWindowCapture(global),
+                    e => Error::Capture(e.to_string()),
+                };
+                let _ = ready_tx.send(Err(e));
             }
         })?;
     match ready_rx.recv() {
@@ -267,6 +324,20 @@ fn run(
         .bind(&qh, 1..=1, ())
         .map_err(|_| hypr_wl::Error::MissingGlobal("ext_image_copy_capture_manager_v1"))?;
     let shm: Option<WlShm> = globals.bind(&qh, 1..=1, ()).ok();
+    let windows = match &cfg.toplevel {
+        None => None,
+        Some(identifier) => Some(Windows {
+            source_mgr: globals.bind(&qh, 1..=1, ()).map_err(|_| {
+                Error::NoWindowCapture("ext_foreign_toplevel_image_capture_source_manager_v1")
+            })?,
+            list: globals
+                .bind(&qh, 1..=1, ())
+                .map_err(|_| Error::NoWindowCapture("ext_foreign_toplevel_list_v1"))?,
+            identifier: identifier.clone(),
+            handles: Vec::new(),
+            target: None,
+        }),
+    };
     let outputs = Outputs::bind(&globals, &qh)?;
     let seat = Seat::bind(&globals, &qh)?;
     let gbm = match (cfg.mode, dmabuf) {
@@ -317,6 +388,7 @@ fn run(
         source_mgr,
         copy_mgr,
         cmd_tx,
+        windows,
         output: None,
         source: None,
         session: None,
@@ -442,11 +514,26 @@ fn run_loop(
     let qh = state.qh.clone();
     queue.roundtrip(state)?;
     queue.roundtrip(state)?;
-    let (output, info) = state.outputs.find(&state.cfg.output)?;
-    tracing::info!(output = %info.name, w = info.width, h = info.height, scale = info.scale, "capturing output");
-    state.output = Some((output.clone(), info));
-
-    let source = state.source_mgr.create_source(&output, &qh, ());
+    // A closed window stops the capture session, which ends the capture as
+    // a removed output does.
+    let source = match state.windows.as_mut() {
+        Some(windows) => {
+            let Some(handle) = windows.take_target() else {
+                return Err(Error::Capture(format!(
+                    "no window with toplevel identifier {}",
+                    windows.identifier
+                )));
+            };
+            tracing::info!(identifier = %windows.identifier, "capturing window");
+            windows.source_mgr.create_source(&handle, &qh, ())
+        }
+        None => {
+            let (output, info) = state.outputs.find(&state.cfg.output)?;
+            tracing::info!(output = %info.name, w = info.width, h = info.height, scale = info.scale, "capturing output");
+            state.output = Some((output.clone(), info));
+            state.source_mgr.create_source(&output, &qh, ())
+        }
+    };
     let session =
         state
             .copy_mgr
@@ -576,7 +663,30 @@ impl State {
         if let Some(s) = self.source.take() {
             s.destroy();
         }
+        if let Some(w) = self.windows.take() {
+            w.destroy();
+        }
         let _ = self.conn.flush();
+    }
+
+    /// The captured window closed: let go of its capture session and source
+    /// at once rather than at the end of the session.
+    fn on_window_closed(&mut self) {
+        tracing::info!("the captured window closed");
+        if let Some((frame, _)) = self.in_flight.take() {
+            frame.destroy();
+        }
+        if let Some(session) = self.session.take() {
+            session.destroy();
+        }
+        if let Some(source) = self.source.take() {
+            source.destroy();
+        }
+        let _ = self.conn.flush();
+        if !self.stopped {
+            self.stopped = true;
+            self.emit(CaptureEvent::Stopped);
+        }
     }
 
     fn choose_format(&self) -> Option<(u32, Vec<u64>)> {
@@ -888,7 +998,7 @@ impl State {
                     }
                 }
             }
-            session_proto::Event::Stopped if kind == Kind::Screen => {
+            session_proto::Event::Stopped if kind == Kind::Screen && !self.stopped => {
                 self.stopped = true;
                 self.emit(CaptureEvent::Stopped);
             }
@@ -1244,6 +1354,63 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, Kind> for State {
     }
 }
 
+impl Dispatch<ExtForeignToplevelListV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &ExtForeignToplevelListV1,
+        e: toplevel_list::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let (toplevel_list::Event::Toplevel { toplevel }, Some(w)) = (e, s.windows.as_mut()) {
+            // Toplevels announced after the window was found are not needed.
+            if w.target.is_some() {
+                toplevel.destroy();
+            } else {
+                w.handles.push((toplevel, String::new()));
+            }
+        }
+    }
+
+    event_created_child!(State, ExtForeignToplevelListV1, [
+        toplevel_list::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtForeignToplevelHandleV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        handle: &ExtForeignToplevelHandleV1,
+        e: toplevel_handle::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(w) = s.windows.as_mut() else {
+            return;
+        };
+        match e {
+            toplevel_handle::Event::Identifier { identifier } => {
+                if let Some((_, id)) = w.handles.iter_mut().find(|(h, _)| h == handle) {
+                    *id = identifier;
+                }
+            }
+            toplevel_handle::Event::Closed if w.target.as_ref() == Some(handle) => {
+                s.on_window_closed();
+            }
+            // A window that closes before the target is chosen must not be
+            // chosen: the handle is inert from here on.
+            toplevel_handle::Event::Closed => {
+                if let Some(at) = w.handles.iter().position(|(h, _)| h == handle) {
+                    w.handles.swap_remove(at).0.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 struct CursorSync;
 
 impl Dispatch<WlCallback, CursorSync> for State {
@@ -1281,6 +1448,7 @@ delegate_noop!(State: ignore WlShm);
 delegate_noop!(State: ignore WlShmPool);
 delegate_noop!(State: ignore WlPointer);
 delegate_noop!(State: ExtOutputImageCaptureSourceManagerV1);
+delegate_noop!(State: ExtForeignToplevelImageCaptureSourceManagerV1);
 delegate_noop!(State: ExtImageCaptureSourceV1);
 delegate_noop!(State: ExtImageCopyCaptureManagerV1);
 

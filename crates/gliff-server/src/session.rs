@@ -15,7 +15,8 @@ use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec, Greeting,
     OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, VideoPipeline, ERROR_NO_CHROMA,
-    ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, PROTOCOL_VERSION,
+    ERROR_NO_CODEC, ERROR_NO_WINDOW, ERROR_NO_WINDOW_CAPTURE, ERROR_NO_WINDOW_IDS, ERROR_SETUP,
+    ERROR_VERSION, FEATURE_SESSION_LOCKED, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Jobs;
@@ -31,10 +32,17 @@ use hypr_wl::Target;
 
 use crate::clipboard::Bridge;
 use crate::notify;
+use crate::window;
 
 pub struct Config {
     pub target: Target,
     pub output: Option<String>,
+    /// Serve this one window (its canonical `hyprctl` address) instead of
+    /// an output.
+    pub window: Option<String>,
+    /// The stable id the window must have: the one a reconnecting client
+    /// was shown before.
+    pub window_id: Option<u64>,
     pub render_node: PathBuf,
     pub low_bandwidth: bool,
     pub bitrate: Option<u32>,
@@ -105,8 +113,22 @@ where
         cfg.target.instance().context("find Hyprland instance"),
     )
     .await?;
-    let output = report_setup(&mut writer, setup_output(&instance, &cfg, &caps)).await?;
+    let located = match &cfg.window {
+        Some(address) => {
+            let mut locator = window::Locator::new(instance.clone(), address.clone());
+            let located = locate_window(&mut writer, &mut locator, address, cfg.window_id).await?;
+            Some((locator, located))
+        }
+        None => None,
+    };
+    let output = match &located {
+        Some((_, located)) => SessionOutput::window(&located.geometry),
+        None => report_setup(&mut writer, setup_output(&instance, &cfg, &caps)).await?,
+    };
     tracing::info!(output = %output.name, output.width, output.height, headless = output.is_headless(), "session output ready");
+    if let Some(address) = &cfg.window {
+        tracing::info!(%address, "serving one window");
+    }
 
     let video = VideoTier::open(cfg.video, cfg.capture, &cfg.render_node);
     let codec = Codec::H264;
@@ -116,6 +138,10 @@ where
             session: SessionInfo {
                 headless: output.is_headless(),
                 output: output.name.clone(),
+                window: located.as_ref().map(|(_, l)| l.title.clone()),
+                window_id: located
+                    .as_ref()
+                    .and_then(|(_, l)| hypr_ipc::window_stable_id(&l.stable_id)),
             },
             outputs: vec![ProtoOutput {
                 name: output.name.clone(),
@@ -169,19 +195,42 @@ where
     let capturer = report_setup(
         &mut writer,
         start_capture(
-            &cfg.target,
-            &output.name,
-            &cfg.render_node,
-            cfg.capture,
-            allow_shm,
-            output.is_headless(),
+            capture_config(
+                &cfg.target,
+                &output.name,
+                &cfg.render_node,
+                cfg.capture,
+                allow_shm,
+                output.is_headless(),
+                located.as_ref().map(|(_, l)| l.stable_id.clone()),
+            ),
             cap_tx,
         ),
     )
     .await?;
 
     let input = report_setup(&mut writer, start_input(&cfg.target, &output.name, &keymap)).await?;
-    input.send(output.logical_extent()).ok();
+    match &located {
+        // The pointer works in the window's monitor, not the window.
+        Some((_, located)) => input.send(located.geometry.extent()).ok(),
+        None => input.send(output.logical_extent()).ok(),
+    };
+    let (window_tx, mut window_rx) = mpsc::unbounded_channel();
+    let locked = located.as_ref().is_some_and(|(_, l)| l.geometry.locked);
+    let window = match (located, &cfg.window) {
+        (Some((locator, located)), Some(address)) => Some(WindowControl {
+            watch: report_setup(
+                &mut writer,
+                window::Watch::start(locator, &located, window_tx).context("watch the window"),
+            )
+            .await?,
+            gate: report_setup(&mut writer, window::Gate::new(located.geometry, &keymap)).await?,
+            send: Vec::new(),
+            address: address.clone(),
+            stable_id: located.stable_id,
+        }),
+        _ => None,
+    };
     if output.is_headless() {
         // Focus follows the pointer, so put it on the new screen right away:
         // otherwise the first launched window lands on the remote's own screen.
@@ -233,6 +282,9 @@ where
             capturer: Some(capturer),
             input: Some(input),
         },
+        window,
+        window_closed: false,
+        remote_locked: false,
         stream,
         encoder_max,
         gpu_encoded: false,
@@ -264,6 +316,9 @@ where
         cursor_shape_id: 0,
     };
 
+    // A window that is locked already at the start says so at once.
+    session.note_locked(locked);
+
     loop {
         let flow = tokio::select! {
             msg = msg_rx.recv() => match msg {
@@ -293,6 +348,25 @@ where
                 ControlFlow::Continue(())
             }
             ev = cap_rx.recv() => session.on_capture(ev)?,
+            // A watch that ended without saying the window closed leaves
+            // nobody to tell where the window is or whether it has focus, so
+            // the session ends rather than let input through unchecked.
+            ev = window_rx.recv(), if session.window.is_some() => {
+                match ev.context("the window watch ended")? {
+                    window::Event::Moved(geometry) => {
+                        session.on_window_moved(geometry);
+                        ControlFlow::Continue(())
+                    }
+                    window::Event::Unreadable => {
+                        session.on_window_unreadable();
+                        ControlFlow::Continue(())
+                    }
+                    window::Event::Closed => {
+                        session.window_closed = true;
+                        ControlFlow::Break(())
+                    }
+                }
+            }
             report = write_reports.recv() => {
                 let elapsed = report.context("writer task ended")??;
                 // A write that took longer than a frame interval means the
@@ -335,6 +409,23 @@ where
         session.pump_encoder()?;
     }
 
+    // A closed window is final: tell the client, so it says so instead of
+    // trying to reconnect.
+    if session.window_closed {
+        tracing::info!("the window closed; ending the session");
+        let message = format!(
+            "The window {} closed",
+            cfg.window.as_deref().unwrap_or_default()
+        );
+        session
+            .writer
+            .finish(
+                ServerMsg::error(ERROR_NO_WINDOW, message),
+                &mut write_reports,
+                CLOSE_WAIT,
+            )
+            .await;
+    }
     // Dropping the session ends it in order; see `impl Drop for Session`.
     drop(session);
     Ok(())
@@ -374,10 +465,71 @@ where
     if let Err(e) = &step {
         // The session ends either way, so a failed write changes nothing.
         let _ = writer
-            .write_msg(&ServerMsg::error(ERROR_SETUP, format!("{e:#}")))
+            .write_msg(&ServerMsg::error(setup_error_code(e), format!("{e:#}")))
             .await;
     }
     step
+}
+
+/// The code a failed setup step is reported with: one the client may retry,
+/// unless the step can never succeed on this server.
+fn setup_error_code(e: &anyhow::Error) -> u16 {
+    match e.downcast_ref() {
+        Some(hypr_capture::Error::NoWindowCapture(_)) => ERROR_NO_WINDOW_CAPTURE,
+        _ => ERROR_SETUP,
+    }
+}
+
+/// Find the served window. A window that is not there is final: it was
+/// closed, or the address is wrong, and asking again will not bring it
+/// back, so the client is told with an error it does not retry.
+async fn locate_window<W>(
+    writer: &mut Framed<W>,
+    locator: &mut window::Locator,
+    address: &str,
+    expected_id: Option<u64>,
+) -> Result<window::Located>
+where
+    W: AsyncWrite + Unpin,
+{
+    let located = report_setup(writer, locator.locate(|| true)).await?;
+    match accept_window(located, address, expected_id) {
+        Ok(located) => Ok(located),
+        Err((code, message)) => {
+            writer.write_msg(&ServerMsg::error(code, &message)).await?;
+            anyhow::bail!("{message}");
+        }
+    }
+}
+
+/// Whether what was found at a window session's address can be served, or
+/// the error to send. `expected_id` is the stable id of the window a
+/// reconnecting client was shown: Hyprland gives a closed window's address
+/// to a later one, which that client must not be handed.
+fn accept_window(
+    located: Option<window::Located>,
+    address: &str,
+    expected_id: Option<u64>,
+) -> Result<window::Located, (u16, String)> {
+    let id = |located: &window::Located| hypr_ipc::window_stable_id(&located.stable_id);
+    match located {
+        None => Err((
+            ERROR_NO_WINDOW,
+            format!("The window {address} is not open on the remote"),
+        )),
+        Some(located) if located.stable_id.is_empty() => Err((
+            ERROR_NO_WINDOW_IDS,
+            "Hyprland on the remote reports no window ids; --window needs Hyprland 0.57 or newer"
+                .to_string(),
+        )),
+        Some(located) if expected_id.is_some_and(|expected| id(&located) != Some(expected)) => {
+            Err((
+                ERROR_NO_WINDOW,
+                format!("The window {address} closed; another window has its address now"),
+            ))
+        }
+        Some(located) => Ok(located),
+    }
 }
 
 /// What the reader task hands the session.
@@ -434,6 +586,13 @@ struct Session {
     video: VideoTier,
     instance: hypr_ipc::Instance,
     output: ServedOutput<SessionOutput, Capturer, Input>,
+    /// Set when the session serves one window: what decides where its
+    /// input goes, and the thread that follows it.
+    window: Option<WindowControl>,
+    /// The served window closed, which ends the session for good.
+    window_closed: bool,
+    /// The remote session is locked, as last told to the client.
+    remote_locked: bool,
     /// Encoded size. Equals the output size, except for a mirrored screen
     /// larger than the client's window, or any output larger than the
     /// encoder's maximum, which are scaled down to fit.
@@ -503,6 +662,8 @@ const REFINE_EVERY: Duration = Duration::from_millis(200);
 /// A static screen produces no damage and so no first frame; after this
 /// long the capture is torn down and retried once with full damage.
 const FIRST_FRAME_DEADLINE: Duration = Duration::from_millis(700);
+/// How long the last message of a session may take to go out.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// The starting ladder level: 30 fps, full quality. It halves the first
 /// burst against level 0 while the controller measures available capacity.
 const START_LEVEL: usize = 1;
@@ -571,13 +732,13 @@ impl Session {
                     self.next_refine_at = Instant::now();
                 }
             }
-            ClientMsg::Key { keycode, pressed } => self.inject(InputCmd::Key {
+            ClientMsg::Key { keycode, pressed } => self.input(InputCmd::Key {
                 code: keycode,
                 pressed,
             }),
-            ClientMsg::PointerMotion { x, y } => self.inject(InputCmd::Motion { x, y }),
+            ClientMsg::PointerMotion { x, y } => self.input(InputCmd::Motion { x, y }),
             ClientMsg::PointerButton { button, pressed } => {
-                self.inject(InputCmd::Button { button, pressed })
+                self.input(InputCmd::Button { button, pressed })
             }
             ClientMsg::PointerAxis {
                 axis,
@@ -589,7 +750,7 @@ impl Session {
                     gliff_proto::Axis::Vertical => InAxis::Vertical,
                     gliff_proto::Axis::Horizontal => InAxis::Horizontal,
                 };
-                self.inject(InputCmd::Axis {
+                self.input(InputCmd::Axis {
                     axis,
                     value,
                     discrete,
@@ -620,12 +781,86 @@ impl Session {
             | ClientMsg::ClipboardAbort { .. } => {}
             ClientMsg::Keymap { keymap } if !keymap.is_empty() => {
                 tracing::debug!(bytes = keymap.len(), "client keymap changed");
-                self.inject(InputCmd::SetKeymap(keymap))
+                self.input(InputCmd::SetKeymap(keymap))
             }
             ClientMsg::Keymap { .. } => {}
             ClientMsg::Hello { .. } => anyhow::bail!("unexpected second Hello"),
         }
         Ok(ControlFlow::Continue(()))
+    }
+
+    /// Forward the client's input: as it is for an output, through the
+    /// window's gate for a window.
+    fn input(&mut self, cmd: InputCmd) {
+        let Some(window) = self.window.as_mut() else {
+            return self.inject(cmd);
+        };
+        if window.gate.on_input(cmd, Instant::now(), &mut window.send) {
+            window.watch.focus();
+        }
+        self.inject_gated();
+    }
+
+    /// Forward what the window's gate let through.
+    fn inject_gated(&mut self) {
+        if let (Some(window), Some(input)) = (&mut self.window, &self.output.input) {
+            for cmd in window.send.drain(..) {
+                input.send(cmd).ok();
+            }
+        }
+    }
+
+    /// The served window moved, changed focus or went to another monitor.
+    fn on_window_moved(&mut self, geometry: window::Geometry) {
+        let Some(window) = self.window.as_mut() else {
+            return;
+        };
+        let scale = geometry.monitor_scale;
+        let locked = geometry.locked;
+        if self.output.name != geometry.monitor {
+            self.output.name.clone_from(&geometry.monitor);
+        }
+        if window
+            .gate
+            .on_geometry(geometry, Instant::now(), &mut window.send)
+        {
+            window.watch.focus();
+        }
+        self.inject_gated();
+        self.note_locked(locked);
+        if (scale - self.output.scale).abs() > 0.001 {
+            // The client maps its pointer through the scale.
+            self.output.scale = scale;
+            self.send_config();
+            self.want_keyframe = true;
+        }
+    }
+
+    /// The watch cannot read where the served window is.
+    fn on_window_unreadable(&mut self) {
+        let Some(window) = self.window.as_mut() else {
+            return;
+        };
+        window.gate.on_unreadable(Instant::now(), &mut window.send);
+        self.inject_gated();
+    }
+
+    /// Tell a client that understands it when the remote session is locked
+    /// or unlocked: its input waits meanwhile.
+    fn note_locked(&mut self, locked: bool) {
+        if locked == self.remote_locked {
+            return;
+        }
+        self.remote_locked = locked;
+        if self
+            .caps
+            .features
+            .iter()
+            .any(|f| f == FEATURE_SESSION_LOCKED)
+        {
+            self.writer
+                .send(ServerMsg::SessionLocked { locked }, Vec::new());
+        }
     }
 
     /// Forward an input event; a dead input thread ends the session elsewhere.
@@ -774,15 +1009,19 @@ impl Session {
                 if !self.output.is_headless() && size != (self.output.width, self.output.height) {
                     self.output.width = size.0;
                     self.output.height = size.1;
-                    if let Some(monitor) = self
-                        .instance
-                        .monitors()?
-                        .iter()
-                        .find(|m| m.name == self.output.name)
-                    {
-                        self.output.scale = monitor.scale;
+                    // A window's scale and pointer extent are its monitor's,
+                    // which the window watch follows.
+                    if self.window.is_none() {
+                        if let Some(monitor) = self
+                            .instance
+                            .monitors()?
+                            .iter()
+                            .find(|m| m.name == self.output.name)
+                        {
+                            self.output.scale = monitor.scale;
+                        }
+                        self.inject(self.output.logical_extent());
                     }
-                    self.inject(self.output.logical_extent());
                     let previous_stream = self.stream;
                     self.fit_mirror(self.client_extent.0, self.client_extent.1)?;
                     if self.stream == previous_stream {
@@ -829,6 +1068,17 @@ impl Session {
             }
             Some(Incoming::Stopped) => {
                 tracing::warn!("capture stopped");
+                // A window's capture stops when the window closes, but the
+                // compositor may end it for other reasons too. Only a
+                // window that is gone is reported as closed, which is
+                // final; anything else ends the session as for an output,
+                // and the client may come back.
+                self.window_closed = self.window.as_ref().is_some_and(|w| {
+                    matches!(
+                        window::is_open(&self.instance, &w.address, &w.stable_id),
+                        Ok(false)
+                    )
+                });
                 return Ok(ControlFlow::Break(()));
             }
             Some(Incoming::Error(e)) => {
@@ -1542,6 +1792,17 @@ impl Drop for Session {
     }
 }
 
+/// A window session's input gate and the thread that follows the window.
+struct WindowControl {
+    gate: window::Gate,
+    /// What the gate lets through, kept between events.
+    send: Vec<InputCmd>,
+    watch: window::Watch,
+    /// The window's address and stable id, to tell whether it is still open.
+    address: String,
+    stable_id: String,
+}
+
 /// The output with the capture and input threads that use it. Dropping it
 /// ends both threads before the output, on every exit from `run`, a `?`
 /// return or an unwinding panic included.
@@ -1588,6 +1849,22 @@ struct SessionOutput {
 }
 
 impl SessionOutput {
+    /// A window on its monitor: the stream is the window's physical size
+    /// (the capture corrects it from the first frame) at the monitor's
+    /// scale.
+    fn window(geometry: &window::Geometry) -> Self {
+        let scale = f64::from(geometry.monitor_scale.max(0.5));
+        let physical = |logical: f64| ((logical * scale).round().max(2.0) as u32) & !1;
+        Self {
+            name: geometry.monitor.clone(),
+            width: physical(geometry.width),
+            height: physical(geometry.height),
+            scale: geometry.monitor_scale,
+            headless: None,
+            awake: None,
+        }
+    }
+
     fn is_headless(&self) -> bool {
         self.headless.is_some()
     }
@@ -1790,13 +2067,18 @@ fn capture_config(
     capture: CaptureMode,
     allow_shm: bool,
     headless: bool,
+    toplevel: Option<String>,
 ) -> CaptureConfig {
     let mut cc = CaptureConfig::new(output.to_string());
+    cc.toplevel = toplevel;
     cc.target = target.clone();
     cc.render_node = render_node.to_path_buf();
     cc.shm_fallback = allow_shm;
     cc.mode = capture;
-    cc.cursor = true;
+    // No cursor session for a window: Hyprland 0.57 keeps sending cursor
+    // events to one whose window has closed and crashes doing so. The
+    // client shows its own pointer over the window instead.
+    cc.cursor = cc.toplevel.is_none();
     // One extra ring slot: the session pins the last sent frame for
     // still-picture refinement.
     cc.buffers = 4;
@@ -1809,16 +2091,7 @@ fn capture_config(
     cc
 }
 
-fn start_capture(
-    target: &Target,
-    output: &str,
-    render_node: &std::path::Path,
-    capture: CaptureMode,
-    allow_shm: bool,
-    headless: bool,
-    tx: UnboundedSender<Incoming>,
-) -> Result<Capturer> {
-    let cc = capture_config(target, output, render_node, capture, allow_shm, headless);
+fn start_capture(cc: CaptureConfig, tx: UnboundedSender<Incoming>) -> Result<Capturer> {
     let sink = Box::new(move |ev: CaptureEvent| {
         let msg = match ev {
             CaptureEvent::Frame(frame) => Incoming::Frame(frame),
@@ -2045,11 +2318,83 @@ mod tests {
                 CaptureMode::Auto,
                 true,
                 headless,
+                None,
             )
         };
         assert_eq!(config(true).max_size, Some(HEADLESS_LIMIT));
         // A mirrored monitor is the size it is.
         assert_eq!(config(false).max_size, None);
+    }
+
+    #[test]
+    fn a_window_is_refused_when_it_is_gone_or_not_the_one_asked_for() {
+        let located = |stable_id: &str| window::Located {
+            stable_id: stable_id.into(),
+            title: "editor".into(),
+            geometry: window::Geometry {
+                monitor: "DP-1".into(),
+                monitor_extent: (1920, 1080),
+                monitor_scale: 1.0,
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+                shown: true,
+                focused: true,
+                locked: false,
+            },
+        };
+        let refused = |located: Option<window::Located>, expected| {
+            accept_window(located, "0xabc", expected)
+                .err()
+                .map(|(code, _)| code)
+        };
+        assert_eq!(refused(Some(located("18000010")), None), None);
+        assert_eq!(refused(Some(located("18000010")), Some(0x18000010)), None);
+        // The address was reused since the client saw the window.
+        assert_eq!(
+            refused(Some(located("18000010")), Some(0x1800000f)),
+            Some(ERROR_NO_WINDOW)
+        );
+        // An id this build cannot read is not taken for the expected one.
+        assert_eq!(
+            refused(Some(located("window-7")), Some(0x18000010)),
+            Some(ERROR_NO_WINDOW)
+        );
+        assert_eq!(refused(None, None), Some(ERROR_NO_WINDOW));
+        assert_eq!(refused(None, Some(0x18000010)), Some(ERROR_NO_WINDOW));
+        assert_eq!(
+            refused(Some(located("")), Some(0x18000010)),
+            Some(ERROR_NO_WINDOW_IDS)
+        );
+    }
+
+    #[test]
+    fn only_a_setup_failure_that_can_pass_is_reported_as_retryable() {
+        let missing = hypr_capture::Error::NoWindowCapture("ext_foreign_toplevel_list_v1");
+        let e = anyhow::Error::from(missing).context("start capture");
+        assert_eq!(setup_error_code(&e), ERROR_NO_WINDOW_CAPTURE);
+        assert!(gliff_proto::is_incompatible(setup_error_code(&e)));
+        assert!(format!("{e:#}").contains("cannot capture single windows"));
+        let e = anyhow::Error::from(hypr_capture::Error::Capture("no frame".into()));
+        assert_eq!(setup_error_code(&e), ERROR_SETUP);
+    }
+
+    #[test]
+    fn a_window_capture_has_no_cursor_session() {
+        let config = |toplevel: Option<&str>| {
+            capture_config(
+                &Target::default(),
+                "DP-1",
+                std::path::Path::new("/dev/dri/renderD128"),
+                CaptureMode::Auto,
+                true,
+                false,
+                toplevel.map(str::to_string),
+            )
+        };
+        assert!(config(None).cursor);
+        assert!(!config(Some("18000010")).cursor);
     }
 
     #[test]

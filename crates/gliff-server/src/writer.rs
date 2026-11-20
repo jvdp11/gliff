@@ -18,6 +18,8 @@ use tokio::task::JoinHandle;
 #[derive(Default)]
 struct Queue {
     packets: VecDeque<(ServerMsg, Vec<Vec<u8>>)>,
+    /// The session is over: end once the queue is written.
+    closing: bool,
 }
 
 impl Queue {
@@ -53,7 +55,9 @@ impl Queue {
                     ServerMsg::CursorShape { .. } | ServerMsg::CursorPos { .. }
                 )
             }),
-            ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } => {
+            ServerMsg::CursorPos { .. }
+            | ServerMsg::Pong { .. }
+            | ServerMsg::SessionLocked { .. } => {
                 self.packets.retain(|(queued, _)| {
                     std::mem::discriminant(queued) != std::mem::discriminant(&msg)
                 });
@@ -65,6 +69,8 @@ impl Queue {
             | ServerMsg::ClipboardData { .. }
             | ServerMsg::ClipboardAck { .. }
             | ServerMsg::ClipboardAbort { .. } => {}
+            // Only `Writer::finish` queues an error, as the last message.
+            ServerMsg::Error { .. } => {}
             _ => unreachable!("unsupported queued server message"),
         }
         self.packets.push_back((msg, payloads));
@@ -77,7 +83,8 @@ impl Queue {
 pub struct Writer {
     queue: Rc<RefCell<Queue>>,
     notify: Rc<Notify>,
-    task: JoinHandle<()>,
+    /// `None` once `finish` took it.
+    task: Option<JoinHandle<()>>,
 }
 
 impl Writer {
@@ -94,6 +101,9 @@ impl Writer {
                 loop {
                     let packet = queue.borrow_mut().packets.pop_front();
                     let Some((msg, payloads)) = packet else {
+                        if queue.borrow().closing {
+                            break;
+                        }
                         notify.notified().await;
                         continue;
                     };
@@ -117,7 +127,7 @@ impl Writer {
             Self {
                 queue,
                 notify,
-                task,
+                task: Some(task),
             },
             report_rx,
         )
@@ -129,6 +139,39 @@ impl Writer {
         self.notify.notify_one();
     }
 
+    /// Write `last` and end, waiting at most `wait` for it to go out. What
+    /// is still queued is dropped: the session is over, and on a slow link
+    /// video ahead of `last` would outlast `wait`, so the client would see
+    /// the connection close instead of the message that says why. The task
+    /// reports every write, so `reports` is drained meanwhile.
+    pub async fn finish(
+        &mut self,
+        last: ServerMsg,
+        reports: &mut mpsc::Receiver<Result<Duration>>,
+        wait: Duration,
+    ) {
+        self.queue.borrow_mut().packets.clear();
+        self.send(last, Vec::new());
+        self.queue.borrow_mut().closing = true;
+        self.notify.notify_one();
+        let Some(mut task) = self.task.take() else {
+            return;
+        };
+        let written = tokio::time::timeout(wait, async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut task => break,
+                    _ = reports.recv() => {}
+                }
+            }
+        })
+        .await;
+        if written.is_err() {
+            task.abort();
+        }
+    }
+
     /// True when no video frame is waiting to be written.
     pub fn video_ready(&self) -> bool {
         self.queue.borrow().video_ready()
@@ -137,7 +180,9 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -327,6 +372,32 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert!(second.is_err());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn finish_drops_what_is_queued_and_writes_the_last_message() {
+        LocalSet::new()
+            .run_until(async {
+                let (socket, peer) = tokio::io::duplex(1024 * 1024);
+                let (mut writer, mut reports) = Writer::spawn(Framed::new(socket));
+                let (msg, payloads) = video(1);
+                writer.send(msg, payloads);
+                writer
+                    .finish(
+                        ServerMsg::error(4, "gone"),
+                        &mut reports,
+                        Duration::from_secs(2),
+                    )
+                    .await;
+                let mut reader = Framed::new(peer);
+                let msg: ServerMsg = reader.read_msg().await.unwrap();
+                assert!(matches!(msg, ServerMsg::Error { code: 4, .. }));
+                assert!(matches!(
+                    reader.read_msg::<ServerMsg>().await,
+                    Err(gliff_transport::Error::Closed)
+                ));
             })
             .await;
     }

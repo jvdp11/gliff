@@ -36,6 +36,10 @@ pub enum Error {
     Gbm(String),
     #[error("capture: {0}")]
     Capture(String),
+    /// A window capture was asked of a compositor without the protocol
+    /// for it; trying again cannot help.
+    #[error("the compositor cannot capture single windows: it does not offer {0}")]
+    NoWindowCapture(&'static str),
     #[error("capture thread is gone")]
     ThreadGone,
 }
@@ -104,6 +108,11 @@ pub struct CaptureConfig {
     pub target: Target,
     /// Output name, e.g. `HDMI-A-1` or `HEADLESS-2`.
     pub output: String,
+    /// Capture this one window instead of `output`: its identifier in
+    /// `ext-foreign-toplevel-list-v1`, which Hyprland reports as `stableId`
+    /// in `hyprctl clients`. The frames are the window's own size and follow
+    /// it as it resizes; the capture stops when the window closes.
+    pub toplevel: Option<String>,
     /// What the ring is made of; see [`CaptureMode`].
     pub mode: CaptureMode,
     /// GBM device for dmabufs; when it cannot be opened capture uses wl_shm.
@@ -152,6 +161,7 @@ impl CaptureConfig {
         Self {
             target: Target::default(),
             output: output.into(),
+            toplevel: None,
             mode: CaptureMode::Auto,
             render_node: PathBuf::from(DEFAULT_RENDER_NODE),
             buffers: 3,

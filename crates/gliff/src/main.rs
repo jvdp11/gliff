@@ -31,7 +31,7 @@ use gtk::glib;
 use gtk4 as gtk;
 use libadwaita as adw;
 use net::Frame;
-use net::{Endpoint, Picture, Status, Worker};
+use net::{Endpoint, Picture, Status, Ui, Worker};
 use recent::Config;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
@@ -68,6 +68,17 @@ struct Cli {
     /// Mirror the named remote output (e.g. `DP-1`) instead of the focused one.
     #[arg(long)]
     output: Option<String>,
+    /// Show one remote window instead of a screen: its address, as `hyprctl
+    /// clients` prints it on the remote (`0x55fe7bfde8c0`). The window stays
+    /// where it is on the remote; this window shows and controls only it.
+    /// A window session keeps no machine list and opens no other tabs.
+    #[arg(
+        long,
+        conflicts_with_all = ["output", "headless", "connect"],
+        requires = "host",
+        value_parser = parse_window
+    )]
+    window: Option<String>,
     /// Hotkey that releases captured shortcuts and hands the keyboard back to
     /// the local compositor. Forms: a chord like `shift+escape`, `ctrl+alt+q`
     /// or `super+escape`; `double-<key>` for a double-tap (e.g.
@@ -80,6 +91,11 @@ struct Cli {
     /// the GLIFF_VIDEO environment variable.
     #[arg(long, value_parser = ["gpu", "cpu"])]
     video: Option<String>,
+}
+
+fn parse_window(text: &str) -> Result<String, String> {
+    hypr_ipc::window_address(text)
+        .ok_or_else(|| format!("`{text}` is not a window address like 0x55fe7bfde8c0"))
 }
 
 /// Everything the UI shares with its callbacks.
@@ -130,7 +146,8 @@ struct App {
     /// keyboard stays local until the pointer leaves, or the picture is
     /// clicked.
     released: Cell<bool>,
-    config_path: PathBuf,
+    /// `None` for a `--window` session, which keeps no machine list.
+    config_path: Option<PathBuf>,
     cli: Cli,
     keymap: keymap::Keymap,
 }
@@ -162,6 +179,12 @@ struct Session {
     /// The server streams a dedicated headless output: its frames carry the
     /// compositor-drawn cursor, so the local pointer is hidden over the video.
     headless: Cell<bool>,
+    /// The title of the one remote window the session shows, if it shows
+    /// one.
+    window: RefCell<Option<String>>,
+    /// That window's stable id on the remote, from the first connection.
+    /// Reconnects ask for the window with this id; see `session_endpoint`.
+    window_id: Cell<Option<u64>>,
     /// Size of the stream the server is sending, from the last decoded frame.
     stream_size: Cell<(u32, u32)>,
     /// The full-quality fit size the stream is drawn into; equals the stream
@@ -185,6 +208,10 @@ struct Session {
     cursor: RefCell<Option<gdk::Cursor>>,
     status: RefCell<String>,
     stats: RefCell<String>,
+    /// A window session's remote stopped answering.
+    stalled: Cell<bool>,
+    /// A window session's remote is locked.
+    remote_locked: Cell<bool>,
 }
 
 impl Session {
@@ -206,6 +233,8 @@ impl Session {
             remembered: Cell::new(false),
             connected: Cell::new(false),
             headless: Cell::new(false),
+            window: RefCell::new(None),
+            window_id: Cell::new(None),
             stream_size: Cell::new((0, 0)),
             stream_view: Cell::new((0, 0)),
             server_view: Cell::new((0, 0)),
@@ -218,6 +247,8 @@ impl Session {
             cursor: RefCell::new(None),
             status: RefCell::new(String::new()),
             stats: RefCell::new(String::new()),
+            stalled: Cell::new(false),
+            remote_locked: Cell::new(false),
         }
     }
 }
@@ -258,12 +289,26 @@ fn endpoints_from_cli(cli: &Cli) -> Vec<Endpoint> {
 fn ssh_endpoint(cli: &Cli, host: &str) -> Endpoint {
     let mut t = SshTarget::new(host.to_string());
     t.server_bin = cli.server_bin.clone();
-    t.server_args = match (&cli.output, cli.headless) {
-        (Some(name), _) => vec!["--output".into(), name.clone()],
-        (None, true) => vec!["--headless".into()],
-        (None, false) => vec!["--output".into(), "auto".into()],
+    t.server_args = match (&cli.window, &cli.output, cli.headless) {
+        (Some(address), _, _) => vec!["--window".into(), address.clone()],
+        (None, Some(name), _) => vec!["--output".into(), name.clone()],
+        (None, None, true) => vec!["--headless".into()],
+        (None, None, false) => vec!["--output".into(), "auto".into()],
     };
     Endpoint::Ssh(t)
+}
+
+/// Where a session connects: its endpoint, and once a window session has
+/// been shown its window, the server is also told that window's stable id.
+/// The remote gives a closed window's address to a later one, and a
+/// reconnect must not end up showing and controlling that one.
+fn session_endpoint(s: &Session) -> Endpoint {
+    let mut endpoint = s.endpoint.clone();
+    if let (Endpoint::Ssh(t), Some(id)) = (&mut endpoint, s.window_id.get()) {
+        t.server_args
+            .extend(["--window-id".into(), format!("{id:x}")]);
+    }
+    endpoint
 }
 
 /// The tab name for an endpoint.
@@ -275,9 +320,77 @@ fn machine_name(endpoint: &Endpoint) -> &str {
 }
 
 /// Title in the `Document — App` form used by GNOME apps, so the machine
-/// is what a task switcher shows first.
-fn window_title(endpoint: &Endpoint) -> String {
-    format!("{} — Gliff", machine_name(endpoint))
+/// is what a task switcher shows first. A remote window leads with its own
+/// title, then the machine, so it is plainly remote.
+fn window_title(s: &Session) -> String {
+    match s.window.borrow().as_deref().map(remote_title) {
+        Some(title) if !title.is_empty() => {
+            format!("{FSI}{title}{PDI} · {} — Gliff", machine_name(&s.endpoint))
+        }
+        _ => format!("{} — Gliff", machine_name(&s.endpoint)),
+    }
+}
+
+/// The longest remote window title shown, in characters.
+const MAX_TITLE: usize = 80;
+
+/// First strong isolate and its end. Around a remote title they keep
+/// right-to-left text in it from reordering what is written next to it.
+const FSI: char = '\u{2068}';
+const PDI: char = '\u{2069}';
+
+/// A remote window's title as the remote sent it, which it controls:
+/// without control characters and the invisible and bidirectional format
+/// characters that could hide or reorder what is shown with it, trimmed,
+/// and cut to [`MAX_TITLE`]. Empty when nothing to show is left. The
+/// joiners stay: emoji sequences and Persian and Indic text need them.
+fn remote_title(title: &str) -> String {
+    const JOINERS: [char; 2] = ['\u{200C}', '\u{200D}'];
+    let unwanted = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200B}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+            )
+    };
+    // What stays with the character before it: joiners, variation
+    // selectors, emoji skin tones and the general combining marks. Other
+    // scripts' own marks are not known here.
+    let attaches = |c: char| {
+        JOINERS.contains(&c)
+            || matches!(
+                c,
+                '\u{0300}'..='\u{036F}'
+                    | '\u{1AB0}'..='\u{1AFF}'
+                    | '\u{1DC0}'..='\u{1DFF}'
+                    | '\u{20D0}'..='\u{20FF}'
+                    | '\u{FE00}'..='\u{FE0F}'
+                    | '\u{FE20}'..='\u{FE2F}'
+                    | '\u{1F3FB}'..='\u{1F3FF}'
+            )
+    };
+    let clean: String = title.chars().filter(|c| !unwanted(*c)).collect();
+    let clean: Vec<char> = clean.trim().chars().collect();
+    if clean.iter().all(|c| JOINERS.contains(c)) {
+        return String::new();
+    }
+    if clean.len() <= MAX_TITLE {
+        return clean.into_iter().collect();
+    }
+    // Not between a character and what attaches to it.
+    let mut end = MAX_TITLE - 1;
+    while end > 0 && (attaches(clean[end]) || clean[end - 1] == JOINERS[1]) {
+        end -= 1;
+    }
+    let mut cut: String = clean[..end].iter().collect();
+    cut.push('…');
+    cut
 }
 
 /// The one window: a header with a tab per machine and the address bar, the
@@ -385,17 +498,28 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     overlay.add_overlay(&hint);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    content.append(&header);
     content.append(&overlay);
     window.set_content(Some(&content));
-    install_fullscreen_bars(
-        &window,
-        &content,
-        &overlay,
-        &header,
-        &fullscreen_btn,
-        &entry,
-    );
+    // A remote window is shown like a local one: the stream alone, with the
+    // machine named in a corner instead of a header with tabs.
+    match (&cli.window, &cli.host) {
+        (Some(_), Some(host)) => {
+            // The picture sits on the window's own colours, not black.
+            overlay.add_css_class("remote-window");
+            install_host_label(&overlay, machine_label(host));
+        }
+        _ => {
+            content.prepend(&header);
+            install_fullscreen_bars(
+                &window,
+                &content,
+                &overlay,
+                &header,
+                &fullscreen_btn,
+                &entry,
+            );
+        }
+    }
 
     let ui = Rc::new(App {
         window: window.clone(),
@@ -419,15 +543,20 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         view_scale: Cell::new(1.0),
         pressed_keys: RefCell::new(BTreeSet::new()),
         released: Cell::new(false),
-        config_path: Config::default_path(),
+        config_path: cli.window.is_none().then(Config::default_path),
         cli: cli.clone(),
         keymap: keymap::watch(),
     });
 
-    let hotkey = ReleaseHotkey::parse(&cli.release_hotkey).unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "invalid --release-hotkey; shortcut release disabled");
-        ReleaseHotkey::None
-    });
+    // A remote window never captures the compositor's shortcuts (see
+    // install_input_handlers), so there is nothing to release.
+    let hotkey = match &cli.window {
+        Some(_) => ReleaseHotkey::None,
+        None => ReleaseHotkey::parse(&cli.release_hotkey).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "invalid --release-hotkey; shortcut release disabled");
+            ReleaseHotkey::None
+        }),
+    };
     install_input_handlers(&ui, &video, &window, hotkey);
     install_resize_handler(&ui);
     install_address_bar(&ui, &connect_btn);
@@ -448,8 +577,12 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     let css = gtk::CssProvider::new();
     css.load_from_string(concat!(
         ".video { background: #000; }",
+        ".remote-window .video { background: @window_bg_color; }",
+        ".remote-window .status-message { color: alpha(@window_fg_color, 0.7); }",
         ".status-message { color: rgba(255,255,255,0.7); font-size: 1.15em; margin: 24px; }",
         ".hint { background: rgba(0,0,0,0.7); color: #fff; padding: 6px 14px; border-radius: 999px; margin-bottom: 24px; }",
+        ".host-label { background: rgba(0,0,0,0.35); color: rgba(255,255,255,0.75); font-size: 0.85em; padding: 2px 10px; border-radius: 999px; margin: 8px; transition: opacity 150ms; }",
+        ".host-label.away { opacity: 0; }",
         ".stats { background: rgba(0,0,0,0.6); color: #fff; padding: 6px; margin: 6px; border-radius: 6px; font-family: monospace; }",
         ".transfers { margin: 6px; }",
         ".transfer { background: rgba(0,0,0,0.7); color: #fff; padding: 6px 8px; border-radius: 6px; }",
@@ -501,10 +634,22 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         *ui.local_clipboard.borrow_mut() = watch;
     }
 
-    window.present();
+    if cli.window.is_none() {
+        window.present();
+    } else {
+        // A remote window opens at its own size, which GTK applies only to
+        // a window not shown yet: wait for the first frame, but not for
+        // long, so a failing connection still shows why.
+        let window = window.clone();
+        glib::timeout_add_local_once(WINDOW_SIZE_WAIT, move || {
+            if !window.is_visible() {
+                window.present();
+            }
+        });
+    }
     // Reconnect the machines that were connected when the window last
     // closed, then any named on the command line, which is shown first.
-    let config = Config::load(&ui.config_path);
+    let config = load_config(&ui);
     let from_cli = endpoints_from_cli(cli);
     for machine in &config.open {
         open_session(&ui, ssh_endpoint(cli, machine));
@@ -767,7 +912,7 @@ fn find_session(ui: &App, name: &str) -> Option<Rc<Session>> {
 /// not remembered yet (a first connect still in progress, or a dev
 /// `--connect`).
 fn tab_names(ui: &App) -> Vec<String> {
-    let mut names = Config::load(&ui.config_path).machines;
+    let mut names = load_config(ui).machines;
     for s in ui.sessions.borrow().iter() {
         if !names.contains(&s.name) {
             names.push(s.name.clone());
@@ -970,12 +1115,12 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
             ui.local_clipboard.borrow().as_ref(),
         );
         if matches!(s.endpoint, Endpoint::Ssh(_)) {
-            let mut config = Config::load(&ui.config_path);
+            let mut config = load_config(ui);
             config.shown = Some(s.name.clone());
             save_config(ui, &config);
         }
     }
-    ui.window.set_title(Some(&window_title(&s.endpoint)));
+    ui.window.set_title(Some(&window_title(s)));
     show_status(ui, &s.status.borrow());
     ui.stats.set_text(&s.stats.borrow());
     match &*s.last_frame.borrow() {
@@ -1021,7 +1166,7 @@ fn stop_session(ui: &Rc<App>, name: &str) {
     s.last_frame.borrow_mut().take();
     // A machine stopped by hand stays stopped when the window reopens.
     if matches!(s.endpoint, Endpoint::Ssh(_)) {
-        let mut config = Config::load(&ui.config_path);
+        let mut config = load_config(ui);
         config.set_open(&s.name, false);
         save_config(ui, &config);
     }
@@ -1044,7 +1189,7 @@ fn stop_session(ui: &Rc<App>, name: &str) {
 
 /// Drop a machine that is not running from the remembered list.
 fn forget_machine(ui: &Rc<App>, name: &str) {
-    let mut config = Config::load(&ui.config_path);
+    let mut config = load_config(ui);
     config.forget(name);
     save_config(ui, &config);
     refresh_tabs(ui);
@@ -1053,16 +1198,27 @@ fn forget_machine(ui: &Rc<App>, name: &str) {
 /// Move the dragged tab next to the one it was dropped on. Only remembered
 /// machines have a place to keep.
 fn move_tab(ui: &Rc<App>, dragged: &str, target: &str, after: bool) {
-    let mut config = Config::load(&ui.config_path);
+    let mut config = load_config(ui);
     if config.move_machine(dragged, target, after) {
         save_config(ui, &config);
         refresh_tabs(ui);
     }
 }
 
+/// The machine list, or an empty one for a `--window` session.
+fn load_config(ui: &App) -> Config {
+    ui.config_path
+        .as_deref()
+        .map(Config::load)
+        .unwrap_or_default()
+}
+
 fn save_config(ui: &App, config: &Config) {
-    if let Err(e) = config.save(&ui.config_path) {
-        tracing::warn!(path = %ui.config_path.display(), error = %e, "cannot save config");
+    let Some(path) = &ui.config_path else {
+        return;
+    };
+    if let Err(e) = config.save(path) {
+        tracing::warn!(path = %path.display(), error = %e, "cannot save config");
     }
 }
 
@@ -1103,6 +1259,8 @@ fn set_stats(ui: &App, s: &Rc<Session>, text: &str) {
 
 /// Go back to a black screen with no stream geometry.
 fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
+    s.stalled.set(false);
+    s.remote_locked.set(false);
     if s.connected.replace(false) {
         refresh_tabs(ui);
     }
@@ -1141,21 +1299,22 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
         &connecting_status(s.last_error.borrow().as_deref()),
     );
 
-    let endpoint = s.endpoint.clone();
+    let endpoint = session_endpoint(&s);
     let video = gliff_sw::VideoMode::resolve(ui.cli.video.as_deref());
     let keymap = ui.keymap.clone();
+    let window = ui.cli.window.is_some();
     std::thread::Builder::new()
         .name("gliff-net".into())
         .spawn(move || {
-            Worker {
-                endpoint,
+            let ui = Ui {
                 video,
                 frames: frame_tx,
                 status: status_tx,
                 input: input_rx,
                 keymap,
-            }
-            .run();
+                window,
+            };
+            Worker { endpoint, ui }.run();
         })
         .expect("spawn network thread");
 
@@ -1172,7 +1331,7 @@ fn remember_machine(ui: &Rc<App>, s: &Session) {
     if !matches!(s.endpoint, Endpoint::Ssh(_)) || s.remembered.replace(true) {
         return;
     }
-    let mut config = Config::load(&ui.config_path);
+    let mut config = load_config(ui);
     config.remember(&s.name);
     config.set_open(&s.name, true);
     save_config(ui, &config);
@@ -1191,7 +1350,7 @@ fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Optio
     set_status(
         &ui,
         &s,
-        &reconnect_status(s.last_error.borrow().as_deref(), n),
+        &reconnect_status(s.last_error.borrow().as_deref(), n, ui.cli.window.is_none()),
     );
     if n > MAX_RETRIES {
         s.gave_up.set(true);
@@ -1213,10 +1372,13 @@ fn connecting_status(error: Option<&str>) -> String {
 }
 
 /// The status for reconnect `attempt`, under the error that ended the
-/// connection, if any.
-fn reconnect_status(error: Option<&str>, attempt: u32) -> String {
-    let next = if attempt > MAX_RETRIES {
+/// connection, if any. Without `tabs` (a remote window) there is no tab to
+/// click to try again.
+fn reconnect_status(error: Option<&str>, attempt: u32, tabs: bool) -> String {
+    let next = if attempt > MAX_RETRIES && tabs {
         "Disconnected — click the tab to reconnect".to_string()
+    } else if attempt > MAX_RETRIES {
+        "Disconnected".to_string()
     } else {
         format!("Reconnecting… (attempt {attempt})")
     };
@@ -1254,6 +1416,11 @@ fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u
                     s.stream_size.set(p.stream);
                     s.stream_view.set(p.view);
                     s.stream_scale.set((p.scale_milli.max(1) as f32) / 1000.0);
+                    if ui.cli.window.is_some() && !ui.window.is_visible() {
+                        let (width, height) = remote_logical_size(p.stream, p.scale_milli);
+                        ui.window.set_default_size(width, height);
+                        ui.window.present();
+                    }
                     if is_active(&ui, &s) {
                         ui.frame
                             .set_frame(texture.clone(), device_scale(&ui), p.view);
@@ -1328,10 +1495,20 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     view_height,
                     fps_cap,
                     headless,
+                    window,
+                    window_id,
                 } => {
                     s.server_view.set((view_width, view_height));
                     s.fps_cap.set(fps_cap);
                     s.headless.set(headless);
+                    s.window.replace(window);
+                    // The first one stays: it is the window that was shown.
+                    if s.window_id.get().is_none() {
+                        s.window_id.set(window_id);
+                    }
+                    if is_active(&ui, &s) {
+                        ui.window.set_title(Some(&window_title(&s)));
+                    }
                     s.resize_requested.set((0, 0));
                     s.last_error.borrow_mut().take();
                     s.retries.set(0);
@@ -1339,7 +1516,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     if !s.connected.replace(true) {
                         refresh_tabs(&ui);
                     }
-                    set_status(&ui, &s, "");
+                    set_status(&ui, &s, &remote_notice(&s));
                     // Visible before the first per-second stats arrive.
                     set_stats(&ui, &s, &video);
                     remember_machine(&ui, &s);
@@ -1438,6 +1615,30 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     tracing::error!(machine = %s.name, error = %e, "connection failed");
                     show_disconnected(&ui, &s);
                     schedule_reconnect(ui.clone(), s.clone(), generation, Some(&e));
+                    return glib::ControlFlow::Break;
+                }
+                Status::Stalled(stalled) => {
+                    s.stalled.set(stalled);
+                    set_status(&ui, &s, &remote_notice(&s));
+                }
+                Status::Locked(locked) => {
+                    s.remote_locked.set(locked);
+                    set_status(&ui, &s, &remote_notice(&s));
+                }
+                Status::WindowGone { closed, detail } => {
+                    tracing::warn!(machine = %s.name, %detail, "the window is gone");
+                    let message = window_gone_status(&s, closed);
+                    *s.last_error.borrow_mut() = Some(message.clone());
+                    set_status(&ui, &s, &message);
+                    show_disconnected(&ui, &s);
+                    s.gave_up.set(true);
+                    // Nothing is left to show: the window goes too, once the
+                    // message has been seen. Only a window opened for that
+                    // one remote window, never one with other machines.
+                    if closed && ui.cli.window.is_some() {
+                        let window = ui.window.clone();
+                        glib::timeout_add_local_once(CLOSE_AFTER_GONE, move || window.close());
+                    }
                     return glib::ControlFlow::Break;
                 }
                 Status::Incompatible(message) => {
@@ -1992,7 +2193,10 @@ fn install_input_handlers(
 
     // While the video has focus, route system shortcuts (Super, Alt-Tab, ...)
     // to the remote session instead of the local compositor.
-    // The compositor answers asynchronously, and may refuse.
+    // The compositor answers asynchronously, and may refuse. A remote window
+    // leaves them local: they belong to the remote desktop, not the window,
+    // and Super+drag should move this window like any other.
+    let inhibit = ui.cli.window.is_none();
     window.connect_realize(|window| {
         if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
             toplevel.connect_shortcuts_inhibited_notify(|t| {
@@ -2012,6 +2216,9 @@ fn install_input_handlers(
             hk => Some(format!("Shortcuts captured — {} to release", hk.describe())),
         };
         focus.connect_enter(move |_| {
+            if !inhibit {
+                return;
+            }
             tracing::debug!("video focused; inhibiting system shortcuts");
             if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
                 toplevel.inhibit_system_shortcuts(None::<&gdk::Event>);
@@ -2035,6 +2242,91 @@ fn install_input_handlers(
         });
     }
     video.add_controller(focus);
+}
+
+/// How long a `--window` session waits for its first frame, to open at the
+/// remote window's size, before it opens anyway.
+const WINDOW_SIZE_WAIT: Duration = Duration::from_secs(2);
+
+/// The remote window's size in logical pixels, which a floating gliff
+/// window opens at to show it without bars: the stream divided by the
+/// scale the server sends, which also undoes any downscaling of the stream.
+fn remote_logical_size(stream: (u32, u32), scale_milli: u32) -> (i32, i32) {
+    // A bogus scale must not ask for an absurd window.
+    const MAX_SIDE: f64 = 16384.0;
+    let scale = f64::from(scale_milli.max(1)) / 1000.0;
+    let logical = |v: u32| (f64::from(v) / scale).round().clamp(1.0, MAX_SIDE) as i32;
+    (logical(stream.0), logical(stream.1))
+}
+
+/// How long a window session shows that its window was closed before the
+/// gliff window closes too.
+const CLOSE_AFTER_GONE: Duration = Duration::from_secs(4);
+
+/// What a window session shows over the picture while its remote is not
+/// responding or is locked, or nothing.
+fn remote_notice(s: &Session) -> String {
+    let host = machine_label(&s.name);
+    if s.stalled.get() {
+        format!("{host} isn't responding…")
+    } else if s.remote_locked.get() {
+        format!("{host} is locked")
+    } else {
+        String::new()
+    }
+}
+
+/// The status for a window that `closed` during the session, or was not
+/// open when it started.
+fn window_gone_status(s: &Session, closed: bool) -> String {
+    let host = machine_label(&s.name);
+    let title = s.window.borrow().as_deref().map(remote_title);
+    match title.filter(|t| !t.is_empty()) {
+        Some(title) if closed => format!("\"{FSI}{title}{PDI}\" was closed on {host}"),
+        None if closed => format!("The window was closed on {host}"),
+        _ => format!("That window isn't open on {host} anymore"),
+    }
+}
+
+/// The machine part of `user@host`, which names it for the label.
+fn machine_label(host: &str) -> &str {
+    host.rsplit('@').next().unwrap_or(host)
+}
+
+/// A small label naming the machine in the top-right corner of a remote
+/// window. It takes no input, so clicks go to the remote window under it,
+/// and it fades out while the pointer is over it.
+fn install_host_label(overlay: &gtk::Overlay, host: &str) {
+    let label = gtk::Label::builder()
+        .label(host)
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::Start)
+        .can_target(false)
+        .css_classes(["host-label"])
+        .build();
+    overlay.add_overlay(&label);
+    let motion = gtk::EventControllerMotion::new();
+    // The video under the label gets the pointer; watch it on the way down.
+    motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let follow = {
+        let (label, overlay) = (label.clone(), overlay.clone());
+        move |x: f64, y: f64| {
+            let point = gtk::graphene::Point::new(x as f32, y as f32);
+            let over = label
+                .compute_bounds(&overlay)
+                .is_some_and(|b| b.contains_point(&point));
+            if over {
+                label.add_css_class("away");
+            } else {
+                label.remove_css_class("away");
+            }
+        }
+    };
+    let on_enter = follow.clone();
+    motion.connect_enter(move |_, x, y| on_enter(x, y));
+    motion.connect_motion(move |_, x, y| follow(x, y));
+    motion.connect_leave(move |_| label.remove_css_class("away"));
+    overlay.add_controller(motion);
 }
 
 /// In fullscreen the header leaves the layout, so the picture gets the whole
@@ -2546,14 +2838,18 @@ mod tests {
         );
         assert_eq!(connecting_status(None), "Connecting…");
         assert_eq!(
-            reconnect_status(Some(e), 1),
+            reconnect_status(Some(e), 1, true),
             "Error: Connection refused (os error 111)\nReconnecting… (attempt 1)"
         );
         assert_eq!(
-            reconnect_status(Some(e), MAX_RETRIES + 1),
+            reconnect_status(Some(e), MAX_RETRIES + 1, true),
             "Error: Connection refused (os error 111)\nDisconnected — click the tab to reconnect"
         );
-        assert_eq!(reconnect_status(None, 2), "Reconnecting… (attempt 2)");
+        assert_eq!(
+            reconnect_status(Some(e), MAX_RETRIES + 1, false),
+            "Error: Connection refused (os error 111)\nDisconnected"
+        );
+        assert_eq!(reconnect_status(None, 2, true), "Reconnecting… (attempt 2)");
     }
 
     #[test]
@@ -2679,6 +2975,142 @@ mod tests {
         assert!(!hk.matches(gdk::Key::Escape, none, None, &lt)); // first tap forwarded
         assert!(hk.matches(gdk::Key::Escape, none, None, &lt)); // quick second releases
         assert!(!hk.matches(gdk::Key::Escape, none, None, &lt)); // counter reset
+    }
+
+    #[test]
+    fn window_flag_serves_one_window_of_the_named_host_only() {
+        let cli =
+            Cli::try_parse_from(["gliff", "--window", "0x55fe7bfde8c0", "me@laptop"]).unwrap();
+        let endpoints = endpoints_from_cli(&cli);
+        let [Endpoint::Ssh(t)] = endpoints.as_slice() else {
+            panic!("one ssh endpoint");
+        };
+        assert_eq!(t.host, "me@laptop");
+        assert_eq!(t.server_args, ["--window", "0x55fe7bfde8c0"]);
+        // The address is checked here, and sent in the form hyprctl prints.
+        let cli =
+            Cli::try_parse_from(["gliff", "--window", "address:0x55FE7BFDE8C0", "h"]).unwrap();
+        assert_eq!(cli.window.as_deref(), Some("0x55fe7bfde8c0"));
+        assert!(Cli::try_parse_from(["gliff", "--window", "class:foot", "h"]).is_err());
+        assert!(Cli::try_parse_from(["gliff", "--window", "0x1"]).is_err());
+        assert!(Cli::try_parse_from(["gliff", "--window", "0x1", "--headless", "h"]).is_err());
+        assert!(
+            Cli::try_parse_from(["gliff", "--window", "0x1", "--output", "DP-1", "h"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["gliff", "--window", "0x1", "--connect", "a:1", "h"]).is_err()
+        );
+    }
+
+    #[test]
+    fn a_reconnect_asks_for_the_window_it_showed() {
+        let cli = Cli::try_parse_from(["gliff", "--window", "0xabc", "me@laptop"]).unwrap();
+        let args = |s: &Session| match session_endpoint(s) {
+            Endpoint::Ssh(t) => t.server_args,
+            Endpoint::Tcp(_) => panic!("an ssh endpoint"),
+        };
+        let s = Session::new(ssh_endpoint(&cli, "me@laptop"));
+        // The first connection goes by the address alone.
+        assert_eq!(args(&s), ["--window", "0xabc"]);
+        s.window_id.set(Some(0x1800000b));
+        assert_eq!(args(&s), ["--window", "0xabc", "--window-id", "1800000b"]);
+        // Asking again adds it once.
+        assert_eq!(args(&s).len(), 4);
+        let s = Session::new(Endpoint::Tcp("127.0.0.1:9070".into()));
+        s.window_id.set(Some(0x1800000b));
+        assert!(matches!(session_endpoint(&s), Endpoint::Tcp(_)));
+    }
+
+    #[test]
+    fn a_remote_window_opens_at_its_logical_size() {
+        // A 1694x1061 window at scale 2, streamed at full size.
+        assert_eq!(remote_logical_size((3388, 2122), 2000), (1694, 1061));
+        // The same window scaled down for the encoder: the scale says so.
+        assert_eq!(remote_logical_size((1148, 720), 678), (1693, 1062));
+        assert_eq!(remote_logical_size((4096, 4096), 1), (16384, 16384));
+    }
+
+    #[test]
+    fn window_sessions_say_what_happened_to_the_remote() {
+        let s = Session::new(Endpoint::Tcp("me@laptop".into()));
+        assert_eq!(remote_notice(&s), "");
+        s.remote_locked.set(true);
+        assert_eq!(remote_notice(&s), "laptop is locked");
+        s.stalled.set(true);
+        assert_eq!(remote_notice(&s), "laptop isn't responding…");
+        assert_eq!(
+            window_gone_status(&s, true),
+            "The window was closed on laptop"
+        );
+        assert_eq!(
+            window_gone_status(&s, false),
+            "That window isn't open on laptop anymore"
+        );
+        s.window.replace(Some("Zen Browser".into()));
+        assert_eq!(
+            window_gone_status(&s, true),
+            "\"\u{2068}Zen Browser\u{2069}\" was closed on laptop"
+        );
+    }
+
+    #[test]
+    fn the_host_label_names_the_machine() {
+        assert_eq!(machine_label("jvdp@omarchy-m1"), "omarchy-m1");
+        assert_eq!(machine_label("omarchy-m1"), "omarchy-m1");
+    }
+
+    #[test]
+    fn a_remote_window_leads_the_title() {
+        let s = Session::new(Endpoint::Tcp("127.0.0.1:9070".into()));
+        assert_eq!(window_title(&s), "127.0.0.1:9070 — Gliff");
+        // The remote's title is isolated from what follows it.
+        let titled = |title: &str| format!("\u{2068}{title}\u{2069} · 127.0.0.1:9070 — Gliff");
+        s.window.replace(Some("notes - nvim".into()));
+        assert_eq!(window_title(&s), titled("notes - nvim"));
+        s.window.replace(Some("  a\nb\u{1b}[31m \t".into()));
+        assert_eq!(window_title(&s), titled("ab[31m"));
+        // Nothing to show: the machine alone.
+        for empty in ["", " \u{a0}\n", "\u{202E}\u{200B}", "\u{200D}\u{200C}"] {
+            s.window.replace(Some(empty.into()));
+            assert_eq!(window_title(&s), "127.0.0.1:9070 — Gliff");
+        }
+    }
+
+    #[test]
+    fn a_remote_title_cannot_hide_or_reorder_what_is_shown_with_it() {
+        // Overrides, embeddings, isolates, marks and invisible characters.
+        assert_eq!(
+            remote_title(
+                "bank\u{202E}\u{2066}\u{2069}\u{061C}\u{200B}\u{200E}\u{200F}\u{2028}\u{2029}\u{2060}\u{206A}\u{206F}\u{FEFF}!"
+            ),
+            "bank!"
+        );
+        // Joiners stay where text needs them.
+        let family = "👨\u{200D}👩\u{200D}👧";
+        assert_eq!(remote_title(family), family);
+        assert_eq!(remote_title("می\u{200C}خواهم"), "می\u{200C}خواهم");
+    }
+
+    #[test]
+    fn a_long_remote_title_is_cut_between_characters() {
+        let cut = remote_title(&"x".repeat(200));
+        assert_eq!(cut, format!("{}…", "x".repeat(MAX_TITLE - 1)));
+        assert_eq!(
+            remote_title(&"ü".repeat(MAX_TITLE)).chars().count(),
+            MAX_TITLE
+        );
+        // The cut would fall after an `e` and before its accent, then
+        // inside an emoji sequence: both go whole.
+        let accented = format!("{}e\u{301}tail", "x".repeat(MAX_TITLE - 2));
+        assert_eq!(
+            remote_title(&accented),
+            format!("{}…", "x".repeat(MAX_TITLE - 2))
+        );
+        let family = format!("{}👨\u{200D}👩\u{200D}👧 tail", "x".repeat(MAX_TITLE - 4));
+        assert_eq!(
+            remote_title(&family),
+            format!("{}…", "x".repeat(MAX_TITLE - 4))
+        );
     }
 }
 

@@ -8,6 +8,7 @@ mod clipboard;
 mod notify;
 mod rate;
 mod session;
+mod window;
 mod writer;
 
 use std::path::PathBuf;
@@ -37,12 +38,23 @@ struct Cli {
     allow_remote: bool,
     /// Mirror an existing output: a name like `DP-1`, or `auto` for the
     /// focused one (the default).
-    #[arg(long, conflicts_with = "headless")]
+    #[arg(long, conflicts_with_all = ["headless", "window"])]
     output: Option<String>,
     /// Create a dedicated headless output sized and scaled to the client
     /// window instead of mirroring.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "window")]
     headless: bool,
+    /// Serve one window instead of an output: its address, as `hyprctl
+    /// clients` prints it (`0x55fe7bfde8c0`). The window stays where it is.
+    /// Input is sent only while it has focus and its workspace is shown,
+    /// aimed inside its rectangle; otherwise the window is focused first.
+    #[arg(long, value_parser = parse_window)]
+    window: Option<String>,
+    /// The stable id (`stableId` in `hyprctl clients`) the window at
+    /// `--window` must have. A reconnecting client passes the one it was
+    /// shown, so it is refused another window that got the address since.
+    #[arg(long, requires = "window", value_parser = parse_window_id)]
+    window_id: Option<u64>,
     /// Hyprland instance signature (default: newest).
     #[arg(long)]
     instance: Option<String>,
@@ -94,7 +106,9 @@ fn main() -> Result<()> {
     let render_node = hypr_capture::render_node_for_target(cli.render_node.as_deref(), &target);
     let cfg = session::Config {
         target,
-        output: if cli.headless {
+        window: cli.window.clone(),
+        window_id: cli.window_id,
+        output: if cli.headless || cli.window.is_some() {
             None
         } else {
             Some(cli.output.clone().unwrap_or_else(|| "auto".into()))
@@ -146,6 +160,16 @@ where
     }
 }
 
+fn parse_window(text: &str) -> Result<String, String> {
+    hypr_ipc::window_address(text)
+        .ok_or_else(|| format!("`{text}` is not a window address like 0x55fe7bfde8c0"))
+}
+
+fn parse_window_id(text: &str) -> Result<u64, String> {
+    hypr_ipc::window_stable_id(text)
+        .ok_or_else(|| format!("`{text}` is not a window's stable id like 18000010"))
+}
+
 /// In --stdio mode nothing else may hold fd 1, or it would corrupt the wire.
 fn assert_stdout_is_free() -> Result<()> {
     // A best-effort check: stdout must be a pipe or socket, not a tty.
@@ -185,5 +209,19 @@ mod tests {
             validate_listen_addresses(&[local[0], "0.0.0.0:9000".parse().unwrap()], false).is_err()
         );
         assert!(validate_listen_addresses(&[], false).is_err());
+    }
+
+    #[test]
+    fn a_window_id_needs_a_window_and_is_checked() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["gliff-server", "--stdio"].iter().chain(args))
+                .map(|cli| cli.window_id)
+        };
+        let id = parse(&["--window", "0xabc", "--window-id", "18000010"]).unwrap();
+        assert_eq!(id, Some(0x18000010));
+        assert_eq!(parse(&["--window", "0xabc"]).unwrap(), None);
+        assert!(parse(&["--window-id", "18000010"]).is_err());
+        assert!(parse(&["--window", "0xabc", "--window-id", "18000010;id"]).is_err());
+        assert!(parse(&["--window", "0xabc", "--window-id", ""]).is_err());
     }
 }

@@ -82,22 +82,32 @@ tiers independently, so every pairing can be tested on one machine.
   `gpu` (the Vulkan device and the VA-API codec capabilities),
   `surfaces` (a VA-API surface written by the split shader and read back
   through the driver), `roundtrip` (synthetic BGRA → encode → decode → PSNR
-  against the CPU reference), `capture`, `input`, `pipeline` (a captured
+  against the CPU reference), `capture` (one frame of an output, or of one
+  window with `--window <address>`, as PNG), `input`, `pipeline` (a captured
   dmabuf through the exact server and client pipelines), `serve-test` (a
   headless protocol client), `stream-bench` (startup milestones, fps,
   latency, interval and size statistics, `--timeline`, `--csv`), `clipboard`
   and `keymap` (watch what the compositor serves), `bench` (the CPU
   reference conversion), and `all` (every non-interactive check). Run it under
   `VK_LAYER_KHRONOS_validation` after touching `gliff-vk`, and with
-  `RUST_LOG=libva=debug` to see the driver's own messages.
+  `RUST_LOG=libva=debug` to see the driver's own messages. `serve-test`
+  takes its extra steps from the environment: `GLIFF_SEND_HELLO=1` clicks
+  the middle of the picture and types `hello` and Return, and
+  `GLIFF_WAIT_FILE=<path>` keeps the session open after the last frame
+  until that file ends in a newline, for at most 10 s, so a test can wait
+  for what the remote did with the input. Whatever the steps, a
+  `ServerMsg::Error` that arrives mid-session ends `serve-test` with that
+  error and a non-zero exit, where it used to be ignored.
 - **`scripts/e2e.sh`** boots a nested Hyprland and asserts PASS across the probe
   checks, the capture pipeline, both Dual420 and Single420 server-plus-client
   streams, the CPU tier matrix (cpu<->cpu and each mixed pairing), the
   rotated-output and odd-sized-output capture on both video tiers,
   clipboard in both directions (as text, as a 1 MiB binary item and as a
   copied directory tree), a mirrored-output resize, a keymap sent
-  mid-session, and the GTK client's shortcut inhibit across repeated focus
-  changes. It needs a Hyprland session, so it is not a CI unit test; run
+  mid-session, the GTK client's shortcut inhibit across repeated focus
+  changes, and a `--window` session (a click and then typing reach a window on
+  a workspace that is not shown, and neither the window beside it nor the
+  focused one, and the window stays where it was). It needs a Hyprland session, so it is not a CI unit test; run
   it on a target machine. Without the GPU tier it skips the GPU cases and
   still runs the CPU cases.
 - **`scripts/bench.sh`** runs a server and `stream-bench` in a nested

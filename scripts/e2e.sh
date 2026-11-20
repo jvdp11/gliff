@@ -17,6 +17,9 @@
 #  10. a keymap sent mid-session is the one the compositor serves its clients
 #  11. a keymap change mid-session reaches clients behind an input method
 #      (fcitx5), when fcitx5 and foot are installed
+#  16. --window: one window on a workspace that is not shown is streamed, a
+#      click and then typing reach it and neither the window beside it nor
+#      the focused one, and it stays where it was, when foot is installed
 #
 # Exits non-zero on the first failure.
 set -uo pipefail
@@ -48,6 +51,11 @@ hl.config({
     misc = {
         force_default_wallpaper = 2,
         disable_splash_rendering = true,
+    },
+    -- A new window tiles to the right of or below the one before it,
+    -- wherever the pointer is.
+    dwindle = {
+        force_split = 2,
     },
     ecosystem = {
         no_update_news = true,
@@ -372,5 +380,102 @@ inhibits=$(grep -c "compositor shortcut inhibit" "$ilog")
     || fail "$inhibits shortcut-inhibit notifications for $focused focus changes"
 rm -rf "$ixdg" "$txdg" "$ilog"
 echo "   shortcut inhibit PASS"
+
+echo "== 16. one window (--window) =="
+# The target shares a workspace that is not shown with one decoy, which
+# pushes it off the monitor's corner; a second decoy has the keyboard on the
+# workspace that is shown. The server must focus the target before the click
+# and the keys, which reach the target only, and leave it where it was. All
+# three live on a screen of their own, on workspaces no earlier section uses.
+if command -v foot >/dev/null; then
+    wdir=$(mktemp -d)
+    window_fail() { rm -rf "$wdir"; fail "one window: $*"; }
+    # Each window stores every byte it is sent at once, not line by line,
+    # and has the terminal report clicks (as ESC [ < 0 ; column ; row, then
+    # M for the press and m for the release), so a click shows as well as a
+    # key. Its file is there once that is set up. The dots keep the window
+    # changing, so frames keep coming.
+    cat > "$wdir/window.sh" <<'WINDOW'
+(while :; do printf .; sleep 0.1; done) &
+stty -icanon -echo min 1 time 0
+printf '\033[?1000h\033[?1006h'
+cat > "$1"
+WINDOW
+    # monitor <name> <fields>: these fields of the monitor, m in Python.
+    monitor() { hyprctl monitors -j | python3 -c "import sys,json; m=next((m for m in json.load(sys.stdin) if '$1' in m['name']), None); m and print($2)"; }
+    monitor_there() { [ -n "$(monitor "$1" "m['name']")" ]; }
+    place() { hyprctl clients -j | python3 -c "import sys,json; c=next((c for c in json.load(sys.stdin) if c['title']=='e2e-$1'), None); c and print(c['address'], c['workspace']['id'], c['monitor'], *c['at'], *c['size'], c['floating'])"; }
+    window_there() { [ -n "$(place "$1")" ]; }
+    window_gone() { [ -z "$(place "$1")" ]; }
+    focused_is() { [ "$(hyprctl activewindow -j | python3 -c "import sys,json; print(json.load(sys.stdin).get('address', ''))")" = "$1" ]; }
+    # open_window <name> <workspace>: a terminal that stores what it is
+    # sent in $wdir/<name>; returns once its window is there and listening.
+    open_window() {
+        hyprctl eval "hl.exec_cmd(\"foot -T e2e-$1 sh $wdir/window.sh $wdir/$1\", { workspace = \"$2 silent\" })" >/dev/null
+        wait_for window_there "$1" || window_fail "the $1 window did not appear"
+        wait_for test -e "$wdir/$1" || window_fail "the $1 window does not store its input"
+    }
+    # Whether the target got exactly the click, then the line.
+    clicked_then_typed() { python3 -c "import re,sys; sys.exit(not re.fullmatch(rb'\x1b\[<0;\d+;\d+M\x1b\[<0;\d+;\d+mhello\n', open(sys.argv[1],'rb').read()))" "$1"; }
+    strayed() { [ -s "$wdir/beside" ] || [ -s "$wdir/focused" ]; }
+    shown() { od -An -c "$@" | tr -s ' \n' ' '; }
+    hyprctl output create headless e2ewindow >/dev/null 2>&1
+    wait_for monitor_there e2ewindow || window_fail "the headless output did not appear"
+    read -r wmon mx my < <(monitor e2ewindow "m['name'], m['x'], m['y']")
+    hyprctl dispatch "hl.dsp.focus({ monitor = \"$wmon\" })" >/dev/null
+    # The target, opened second, tiles to the right of or below the decoy
+    # (force_split in the config), so it is not at the monitor's corner.
+    open_window beside 16
+    open_window target 16
+    open_window focused 17
+    read -r waddr wws _ wx wy ww wh _ < <(place target)
+    read -r _ _ _ bx by bw bh _ < <(place beside)
+    read -r faddr _ < <(place focused)
+    # Showing the focused decoy's workspace hides the target's.
+    hyprctl dispatch "hl.dsp.focus({ workspace = \"17\" })" >/dev/null
+    hyprctl dispatch "hl.dsp.focus({ window = \"address:$faddr\" })" >/dev/null
+    wait_for focused_is "$faddr" || window_fail "the focused decoy did not take focus"
+    [ "$(monitor "$wmon" "m['activeWorkspace']['id']")" != "$wws" ] || window_fail "the target's workspace is shown"
+    # A click sent without the target's offset on its monitor has to miss
+    # the target for the decoys to tell: it would land in the one beside it.
+    ox=$((mx + ww / 2)); oy=$((my + wh / 2))
+    [ "$ox" -ge "$bx" ] && [ "$ox" -lt $((bx + bw)) ] && [ "$oy" -ge "$by" ] && [ "$oy" -lt $((by + bh)) ] \
+        || window_fail "the target at $wx,$wy (${ww}x$wh) is not clear of the monitor's corner"
+    before=$(place target)
+    RUST_LOG=info "$SERVER" --listen 127.0.0.1:9056 --window "$waddr" --instance "$NEST_SIG" >/tmp/gliff-e2e-server.log 2>&1 &
+    wsp=$!; PIDS+=("$wsp")
+    wait_recv "listening" /tmp/gliff-e2e-server.log || window_fail "the server did not start ($(tail -n 2 /tmp/gliff-e2e-server.log | tr '\n' ' '))"
+    focused_is "$faddr" || window_fail "the focused decoy lost focus before the session"
+    # The probe sends the click and the keys once, then stays until the
+    # target has stored the Return or its own deadline passes, so the time
+    # the server takes to focus the window does not decide the result.
+    wlog=$wdir/client.log
+    GLIFF_SEND_HELLO=1 GLIFF_WAIT_FILE="$wdir/target" timeout 30 $PROBE --video "$CLIENT_VIDEO" serve-test --connect 127.0.0.1:9056 --frames 8 >"$wlog" 2>&1 \
+        || window_fail "client ($(tail -n 4 "$wlog" | tr '\n' ' '))"
+    kill "$wsp" 2>/dev/null
+    after=$(place target)
+    # Nothing orders a stray event, which goes through another terminal,
+    # before the target's Return, so the decoys get 2 s more. Empty files
+    # then show that nothing reached them up to that point.
+    for _ in $(seq 1 8); do strayed && break; sleep 0.25; done
+    stray=$(shown "$wdir/beside" "$wdir/focused")
+    clicked_then_typed "$wdir/target"; typed=$?; got=$(shown "$wdir/target")
+    out=$(cat "$wlog")
+    for name in beside target focused; do
+        hyprctl dispatch "hl.dsp.window.close({ window = \"title:e2e-$name\" })" >/dev/null
+        wait_for window_gone "$name" || window_fail "the $name window did not close"
+    done
+    hyprctl output remove "$wmon" >/dev/null 2>&1
+    rm -rf "$wdir"
+    echo "$out" | grep -q "^PASS" || fail "one window: client ($(echo "$out" | tail -1))"
+    echo "$out" | grep -q "^FAIL" && fail "one window: client ($(echo "$out" | grep '^FAIL' | head -1))"
+    echo "$out" | grep -q "window=Some(\"e2e-target\")" || fail "window title not announced ($(echo "$out" | grep HelloAck))"
+    [ "$typed" = 0 ] || fail "window got '$got', want a click, then 'hello' and Return"
+    [ -z "$stray" ] || fail "input reached another window:$stray"
+    [ "$before" = "$after" ] || fail "window moved: '$before' -> '$after'"
+    echo "   one window PASS"
+else
+    echo "   skipped (needs foot)"
+fi
 
 echo "E2E PASS: all checks passed"

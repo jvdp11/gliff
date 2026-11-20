@@ -12,7 +12,7 @@ use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
 use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
 use wayland_client::protocol::wl_output::{self, WlOutput};
-use wayland_client::protocol::wl_registry::WlRegistry;
+use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
@@ -147,6 +147,9 @@ pub struct OutputInfo {
     pub transform: u32,
     pub refresh_mhz: i32,
     pub done: bool,
+    /// The name of the output's global in the registry, by which its
+    /// removal is announced.
+    pub global: u32,
 }
 
 impl OutputInfo {
@@ -174,18 +177,63 @@ impl Outputs {
     where
         D: Dispatch<WlOutput, ()> + 'static,
     {
-        let mut list = Vec::new();
-        let names: Vec<u32> = globals.contents().with_list(|l| {
+        let found: Vec<(u32, u32)> = globals.contents().with_list(|l| {
             l.iter()
                 .filter(|g| g.interface == WlOutput::interface().name)
-                .map(|g| g.name)
+                .map(|g| (g.name, g.version))
                 .collect()
         });
-        for name in names {
-            let output: WlOutput = globals.registry().bind(name, 4, qh, ());
-            list.push((output, OutputInfo::default()));
+        let mut outputs = Self::default();
+        for (global, version) in found {
+            outputs.add(globals.registry(), global, version, qh);
         }
-        Ok(Self { list })
+        Ok(outputs)
+    }
+
+    fn add<D>(&mut self, registry: &WlRegistry, global: u32, version: u32, qh: &QueueHandle<D>)
+    where
+        D: Dispatch<WlOutput, ()> + 'static,
+    {
+        let output: WlOutput = registry.bind(global, version.min(4), qh, ());
+        let info = OutputInfo {
+            global,
+            ..Default::default()
+        };
+        self.list.push((output, info));
+    }
+
+    /// Handle a `wl_registry` event: track an output the compositor
+    /// announces after [`bind`](Self::bind), such as one plugged in later,
+    /// and forget one it removes, so that a name is never looked up among
+    /// outputs that are gone. A new output's name arrives with the
+    /// `wl_output` events that follow.
+    pub fn on_global<D>(
+        &mut self,
+        registry: &WlRegistry,
+        event: &wl_registry::Event,
+        qh: &QueueHandle<D>,
+    ) where
+        D: Dispatch<WlOutput, ()> + 'static,
+    {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } if interface == WlOutput::interface().name => {
+                self.add(registry, *name, *version, qh);
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                self.list.retain(|(output, info)| {
+                    let removed = info.global == *name;
+                    if removed && output.version() >= 3 {
+                        output.release();
+                    }
+                    !removed
+                });
+            }
+            _ => {}
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&(WlOutput, OutputInfo)> {

@@ -97,10 +97,14 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         frame_delay_ms: u64,
     },
-    /// Capture one frame of an output and write it as PNG
+    /// Capture one frame of an output, or of one window, and write it as PNG
     Capture {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "window")]
         output: Option<String>,
+        /// Capture this window instead of an output: its address, as
+        /// `hyprctl clients` prints it
+        #[arg(long)]
+        window: Option<String>,
         #[arg(long, default_value = "capture.png")]
         png: PathBuf,
         /// Also wait for a cursor shape event
@@ -228,9 +232,10 @@ fn main() -> Result<()> {
         )?,
         Cmd::Capture {
             output,
+            window,
             png,
             cursor,
-        } => capture(&target, &node, capture_mode, output, &png, cursor)?,
+        } => capture(&target, &node, capture_mode, output, window, &png, cursor)?,
         Cmd::Input {
             output,
             text,
@@ -436,11 +441,33 @@ fn capture(
     node: &std::path::Path,
     mode: CaptureMode,
     output: Option<String>,
+    window: Option<String>,
     png_path: &std::path::Path,
     cursor: bool,
 ) -> Result<()> {
-    let output = pick_output(target, output)?;
+    let toplevel = window
+        .map(|w| -> Result<String> {
+            let address = hypr_ipc::window_address(&w)
+                .ok_or_else(|| anyhow!("{w} is not a window address"))?;
+            let client = target
+                .instance()?
+                .clients()?
+                .into_iter()
+                .find(|c| c.address == address)
+                .ok_or_else(|| anyhow!("no window {address}"))?;
+            println!(
+                "  window {address} ({}, {}x{}) toplevel identifier {}",
+                client.class, client.size.0, client.size.1, client.stable_id
+            );
+            Ok(client.stable_id)
+        })
+        .transpose()?;
+    let output = match toplevel {
+        Some(_) => String::new(),
+        None => pick_output(target, output)?,
+    };
     let mut cfg = CaptureConfig::new(output.clone());
+    cfg.toplevel = toplevel;
     cfg.target = target.clone();
     cfg.render_node = node.to_path_buf();
     cfg.mode = mode;
@@ -603,12 +630,12 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
         writer.write_msg(&ClientMsg::Hello { version: gliff_proto::PROTOCOL_VERSION, keymap: String::new(), caps }).await?;
         let ack = reader.read_msg::<ServerMsg>().await?;
         let ServerMsg::HelloAck { session, outputs, .. } = ack else { bail!("expected HelloAck, got {ack:?}") };
-        eprintln!("  HelloAck: headless={} output={} ({} outputs)", session.headless, session.output, outputs.len());
+        eprintln!("  HelloAck: headless={} output={} window={:?} ({} outputs)", session.headless, session.output, session.window, outputs.len());
         // A Ping may arrive before the StreamConfig; answer it right away.
-        let (mut w, mut h, mut chroma) = loop {
+        let (mut w, mut h, mut chroma, mut stream_scale) = loop {
             match reader.read_msg::<ServerMsg>().await? {
                 ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,
-                ServerMsg::StreamConfig { width, height, chroma, .. } => break (width as usize, height as usize, chroma),
+                ServerMsg::StreamConfig { width, height, chroma, scale_milli, .. } => break (width as usize, height as usize, chroma, scale_milli),
                 o => bail!("expected StreamConfig, got {o:?}"),
             }
         };
@@ -649,6 +676,18 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
         } else {
             Vec::new()
         };
+        // GLIFF_SEND_HELLO clicks the middle of the picture and types
+        // "hello" and Return there, instead of asking for a resize.
+        let mut send_hello_pending = std::env::var_os("GLIFF_SEND_HELLO").is_some();
+        let send_hello = send_hello_pending;
+        // GLIFF_WAIT_FILE keeps the session open after the last frame until
+        // this file ends in a newline, such as the Return typed above once
+        // the remote has stored it. The server holds input while it focuses
+        // a window, so the text can land after the frames are in.
+        const WAIT_FILE_FOR: Duration = Duration::from_secs(10);
+        let wait_file = std::env::var_os("GLIFF_WAIT_FILE").map(PathBuf::from);
+        let has_line = |path: &PathBuf| std::fs::read(path).is_ok_and(|bytes| bytes.ends_with(b"\n"));
+        let mut wait_until: Option<tokio::time::Instant> = None;
         let recv_file = std::env::var("GLIFF_RECV_CLIP_FILE").ok();
         let recv_dir = std::env::var("GLIFF_RECV_CLIP_DIR").ok().map(PathBuf::from);
         let mut clip_recv: Vec<u8> = Vec::new();
@@ -687,8 +726,24 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
             eprintln!("CLIP-RECV-FILES: {} entries", files.len());
             Ok(None)
         }
-        while got < frames {
-            let msg = reader.read_msg::<ServerMsg>().await?;
+        loop {
+            let waiting = if got < frames {
+                None
+            } else {
+                match &wait_file {
+                    Some(path) if !has_line(path) => Some((path, *wait_until.get_or_insert_with(|| tokio::time::Instant::now() + WAIT_FILE_FOR))),
+                    _ => break,
+                }
+            };
+            let msg = match waiting {
+                None => reader.read_msg::<ServerMsg>().await?,
+                // Frames may stop while the file is awaited; the wait ends all the same.
+                Some((path, deadline)) => match tokio::time::timeout_at(deadline, reader.read_msg::<ServerMsg>()).await {
+                    Ok(msg) => msg?,
+                    Err(_) if has_line(path) => break,
+                    Err(_) => bail!("{} has no complete line {} s after the last frame", path.display(), WAIT_FILE_FOR.as_secs()),
+                },
+            };
             match msg {
                 ServerMsg::VideoFrame { frame_id, keyframe, data_len, aux_len, .. } => {
                     let main = reader.read_payload(data_len).await?;
@@ -715,7 +770,23 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                             writer.write_msg(&ClientMsg::Key { keycode, pressed: false }).await?;
                         }
                     }
-                    if got == 3 { writer.write_msg(&ClientMsg::Resize { width: 800, height: 600, scale: 2.0 }).await?; }
+                    if got == 3 && !send_hello { writer.write_msg(&ClientMsg::Resize { width: 800, height: 600, scale: 2.0 }).await?; }
+                    // Once, even if a later packet decodes to no frame.
+                    if got == 3 && std::mem::take(&mut send_hello_pending) {
+                        // The middle of the stream, in the remote's logical space.
+                        let scale = f64::from(stream_scale.max(1)) / 1000.0;
+                        let (x, y) = (w as f64 / 2.0 / scale, h as f64 / 2.0 / scale);
+                        writer.write_msg(&ClientMsg::PointerMotion { x, y }).await?;
+                        for pressed in [true, false] {
+                            writer.write_msg(&ClientMsg::PointerButton { button: hypr_input::keys::BTN_LEFT, pressed }).await?;
+                        }
+                        use hypr_input::keys::{KEY_E, KEY_ENTER, KEY_H, KEY_L, KEY_O};
+                        for keycode in [KEY_H, KEY_E, KEY_L, KEY_L, KEY_O, KEY_ENTER] {
+                            writer.write_msg(&ClientMsg::Key { keycode, pressed: true }).await?;
+                            writer.write_msg(&ClientMsg::Key { keycode, pressed: false }).await?;
+                        }
+                        eprintln!("  clicked at {x:.0},{y:.0} and typed hello");
+                    }
                     if got == 4 && (send_clip.is_some() || send_file.is_some() || !send_files.entries.is_empty()) {
                         let mut mime_types: Vec<String> = Vec::new();
                         if send_clip.is_some() { mime_types.extend(TEXT_MIMES.iter().map(|m| m.to_string())); }
@@ -730,6 +801,7 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                         decoder = serve_decoder(&gpu, c != ChromaMode::Single420, width, height)?;
                     }
                     w = width as usize; h = height as usize; chroma = c;
+                    stream_scale = scale_milli;
                     eprintln!("  reconfig to {w}x{h} scale {scale_milli}");
                     scaled = if session.headless { scale_milli == 2000 } else { w <= 800 && h <= 600 && scale_milli < 1000 };
                 }
@@ -783,14 +855,15 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                     if let Some(s) = serving.as_mut() { s.3 = s.3.saturating_sub(1); }
                     push_chunks(&mut writer, &mut serving).await?;
                 }
-                ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } | ServerMsg::Error { .. } => {}
+                ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } => {}
+                ServerMsg::Error { code, message, .. } => bail!("server error {code}: {message}"),
                 _ => {}
             }
         }
         writer.write_msg(&ClientMsg::Bye).await?;
         eprintln!("RESULT decoded {got} frames, {keyframes} keyframes");
         status(got >= frames && keyframes >= 1, &format!("decoded {got} frames from the server ({keyframes} keyframes, resize honoured)"));
-        if frames > 3 {
+        if frames > 3 && !send_hello {
             let what = if session.headless { "server applied the requested output scale" } else { "server scaled the mirrored screen down to the window" };
             status(scaled, what);
         }

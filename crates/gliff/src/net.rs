@@ -5,23 +5,26 @@
 //! The Vulkan objects live entirely on this worker thread; only dmabuf fds
 //! and plain values cross to the GTK thread.
 
+use std::cell::Cell;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::mpsc::{Sender as StdSender, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
 
 use anyhow::Context;
 use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
-    ClipboardMsg, Codec, ServerMsg, VideoPipeline, PROTOCOL_VERSION,
+    ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_NO_WINDOW, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
 use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
 use gliff_transport::{spawn_ssh, Framed, SshTarget};
 use gliff_vk::{Decoder, DisplayFrame, Gpu};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::{self, unbounded_channel, UnboundedReceiver};
 
 use crate::clipboard::{Bridge, ToWorker};
@@ -45,6 +48,10 @@ const MAX_ZOOMED_PIXELS: u64 = 7680 * 4320;
 const MAX_ZOOMED_SIDE: u32 = 8192;
 // Matches the cursor size the UI accepts (`remote_cursor`).
 const MAX_CURSOR: u32 = 1024;
+// A window session pings this often, and reports the remote as not
+// responding after this long without hearing from it.
+const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(1);
+const STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A decoded frame with the geometry it was configured under, so the UI
 /// never paints a frame with another configuration's view or scale (frames
@@ -72,6 +79,11 @@ pub enum Status {
         /// The server serves a dedicated headless output whose frames carry
         /// the compositor-drawn cursor.
         headless: bool,
+        /// The title of the one window a `--window` session shows.
+        window: Option<String>,
+        /// That window's stable id on the remote, to ask for the same
+        /// window again when the session reconnects.
+        window_id: Option<u64>,
     },
     Stats {
         fps: f32,
@@ -108,12 +120,30 @@ pub enum Status {
     /// The two ends speak different protocol versions, so retrying cannot
     /// help.
     Incompatible(String),
+    /// The window a `--window` session serves is gone: it `closed` during
+    /// the session, or was not open at the start. Retrying cannot help;
+    /// `detail` is the server's own message.
+    WindowGone {
+        closed: bool,
+        detail: String,
+    },
+    /// A `--window` session's remote stopped answering, or answers again.
+    Stalled(bool),
+    /// A `--window` session's remote was locked or unlocked.
+    Locked(bool),
     Closed,
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct Incompatible(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{detail}")]
+struct WindowGone {
+    closed: bool,
+    detail: String,
+}
 
 /// A remote cursor image: `argb` holds `width` x `height` BGRA pixels.
 pub struct CursorShape {
@@ -302,6 +332,11 @@ pub enum Frame {
 
 pub struct Worker {
     pub endpoint: Endpoint,
+    pub ui: Ui,
+}
+
+/// What the UI gives a session and takes from it.
+pub struct Ui {
     pub video: VideoMode,
     /// Bounded so a stalled UI thread cannot make the decoder buffer frames
     /// without limit; when full, the newest frame is dropped (latest-wins).
@@ -309,6 +344,10 @@ pub struct Worker {
     pub status: StdSender<Status>,
     pub input: UnboundedReceiver<ToWorker>,
     pub keymap: Keymap,
+    /// The session was started for one remote window (`--window`). Only
+    /// then does the server get to name a window, report a lock or end the
+    /// session for good because the window is gone.
+    pub window: bool,
 }
 
 impl Worker {
@@ -320,52 +359,84 @@ impl Worker {
         {
             Ok(rt) => rt,
             Err(e) => {
-                let _ = self.status.send(Status::Error(e.to_string()));
+                let _ = self.ui.status.send(Status::Error(e.to_string()));
                 return;
             }
         };
         let local = tokio::task::LocalSet::new();
-        let status = self.status.clone();
+        let status = self.ui.status.clone();
         let result: anyhow::Result<()> = local.block_on(&rt, async move {
             match self.endpoint {
                 Endpoint::Tcp(ref addr) => {
                     let stream = tokio::net::TcpStream::connect(addr).await?;
                     stream.set_nodelay(true)?;
                     let (rd, wr) = tokio::io::split(stream);
-                    session(
-                        rd,
-                        wr,
-                        self.video,
-                        self.frames,
-                        self.status,
-                        self.input,
-                        self.keymap,
-                    )
-                    .await
+                    session(rd, wr, self.ui).await
                 }
                 Endpoint::Ssh(ref target) => {
-                    let ssh = spawn_ssh(target)?;
-                    session(
-                        ssh.stdout,
-                        ssh.stdin,
-                        self.video,
-                        self.frames,
-                        self.status,
-                        self.input,
-                        self.keymap,
-                    )
-                    .await
+                    let window = self.ui.window;
+                    let mut ssh = spawn_ssh(target)?;
+                    let ended = session(ssh.stdout, ssh.stdin, self.ui).await;
+                    // A server from before `--window` refuses the flag and
+                    // exits before it says anything; trying again cannot
+                    // help.
+                    if ended.is_err() && window {
+                        let exit = tokio::time::timeout(EXIT_WAIT, ssh.child.wait()).await;
+                        if matches!(exit, Ok(Ok(status)) if refused_arguments(status)) {
+                            return Err(Incompatible(format!(
+                                "gliff-server on {} did not accept its command line; \
+                                 --window needs a newer gliff-server there",
+                                target.host
+                            ))
+                            .into());
+                        }
+                    }
+                    ended
                 }
             }
         });
         if let Err(e) = result {
             let _ = status.send(match e.downcast::<Incompatible>() {
                 Ok(Incompatible(message)) => Status::Incompatible(message),
-                Err(e) => Status::Error(e.to_string()),
+                Err(e) => match e.downcast::<WindowGone>() {
+                    Ok(WindowGone { closed, detail }) => Status::WindowGone { closed, detail },
+                    Err(e) => Status::Error(e.to_string()),
+                },
             });
         } else {
             let _ = status.send(Status::Closed);
         }
+    }
+}
+
+/// How long a failed window session waits for ssh to exit, to see why.
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether ssh exited with the status `gliff-server` has for a command line
+/// it does not accept (2, from its argument parser). ssh passes the remote
+/// command's status on and uses 255 for failures of its own.
+fn refused_arguments(status: std::process::ExitStatus) -> bool {
+    status.code() == Some(2)
+}
+
+/// The connection's read half, noting when bytes last arrived on it.
+struct Heard<R> {
+    inner: R,
+    at: Rc<Cell<tokio::time::Instant>>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Heard<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.at.set(tokio::time::Instant::now());
+        }
+        read
     }
 }
 
@@ -437,20 +508,24 @@ fn tier_label(pipeline: Option<VideoPipeline>, decoder: &VideoDecoder) -> String
     format!("{server}→{}", decoder.label())
 }
 
-async fn session<R, W>(
-    rd: R,
-    wr: W,
-    video: VideoMode,
-    frames: SyncSender<Picture>,
-    status: StdSender<Status>,
-    mut input: UnboundedReceiver<ToWorker>,
-    mut keymap: Keymap,
-) -> anyhow::Result<()>
+async fn session<R, W>(rd: R, wr: W, ui: Ui) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin + 'static,
     W: AsyncWrite + Unpin + 'static,
 {
-    let mut reader = Framed::new(rd);
+    let Ui {
+        video,
+        frames,
+        status,
+        mut input,
+        mut keymap,
+        window: window_session,
+    } = ui;
+    let heard = Rc::new(Cell::new(tokio::time::Instant::now()));
+    let mut reader = Framed::new(Heard {
+        inner: rd,
+        at: heard.clone(),
+    });
     let mut writer = Framed::new(wr);
 
     let gpu = open_gpu(video);
@@ -486,6 +561,8 @@ where
     // estimate is seeded ahead of the first frame ack.
     let mut got_ack = false;
     let mut headless = false;
+    let mut window = None;
+    let mut window_id = None;
     let (mut cfg, pipeline) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
@@ -501,6 +578,12 @@ where
                 }
                 tracing::debug!(?features, "server features");
                 headless = session.headless;
+                // A server asked for an output has no window to name, and
+                // is not believed when it names one.
+                if window_session {
+                    window = session.window;
+                    window_id = session.window_id;
+                }
                 got_ack = true;
             }
             ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,
@@ -524,6 +607,17 @@ where
                 )?;
                 break (cfg, pipeline);
             }
+            ServerMsg::Error {
+                code: ERROR_NO_WINDOW,
+                message,
+                ..
+            } if window_session => {
+                return Err(WindowGone {
+                    closed: false,
+                    detail: message,
+                }
+                .into())
+            }
             ServerMsg::Error { code, message, .. } if is_incompatible(code) => {
                 return Err(Incompatible(message).into())
             }
@@ -541,6 +635,8 @@ where
         view_height: cfg.view.1,
         fps_cap: cfg.fps_cap,
         headless,
+        window: window.clone(),
+        window_id,
     });
     let decode_on = match (&decoder, &gpu) {
         (VideoDecoder::Gpu(_), Some(g)) => g.name.as_str(),
@@ -651,6 +747,36 @@ where
     // Geometry of the picture the GPU decoder holds, for a redraw: a
     // geometry-only StreamConfig may have moved `view` on since.
     let mut last_gpu_geometry: Option<Geometry> = None;
+    // A window session pings the server, which answers even while its
+    // window is still and sends no frames: any bytes from it mean it is
+    // there, a message need not be complete, so a keyframe that takes long
+    // to arrive is not silence. A remote that is asleep or out of reach is
+    // reported, and that is all: like any session, this one leaves it to
+    // the transport (ssh, TCP) to give up on a dead link, so a remote that
+    // wakes up again carries on where it was. On its own task, as the loop
+    // below does not come round while it reads a frame's payload.
+    if window_session {
+        let (status, out_tx) = (status.clone(), out_tx.clone());
+        tokio::task::spawn_local(async move {
+            let mut heartbeat = tokio::time::interval(HEARTBEAT);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut stalled = false;
+            loop {
+                heartbeat.tick().await;
+                let silent = heard.get().elapsed() > STALL_AFTER;
+                if silent != stalled {
+                    stalled = silent;
+                    let _ = status.send(Status::Stalled(stalled));
+                }
+                if out_tx
+                    .send((ClientMsg::Ping { t: now_ms() }, Bytes::new()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
     loop {
         let read = tokio::select! {
             read = reader.read_msg::<ServerMsg>() => read,
@@ -876,6 +1002,8 @@ where
                     view_height,
                     fps_cap,
                     headless,
+                    window: window.clone(),
+                    window_id,
                 });
             }
             ServerMsg::CursorShape {
@@ -893,6 +1021,22 @@ where
                 let _ = out_tx.send((ClientMsg::Pong { t }, Bytes::new()));
             }
             ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } => {}
+            ServerMsg::SessionLocked { locked } => {
+                if window_session {
+                    let _ = status.send(Status::Locked(locked));
+                }
+            }
+            ServerMsg::Error {
+                code: ERROR_NO_WINDOW,
+                message,
+                ..
+            } if window_session => {
+                return Err(WindowGone {
+                    closed: true,
+                    detail: message,
+                }
+                .into())
+            }
             ServerMsg::Error { code, message, .. } if is_incompatible(code) => {
                 return Err(Incompatible(message).into())
             }
@@ -1258,6 +1402,16 @@ mod session_tests {
     impl FakeServer {
         /// Answer the worker's Hello and send the first StreamConfig.
         async fn handshake(&mut self, config: ServerMsg) {
+            self.handshake_for(None, None, config).await;
+        }
+
+        /// The same, naming a window and its stable id in the answer.
+        async fn handshake_for(
+            &mut self,
+            window: Option<&str>,
+            window_id: Option<u64>,
+            config: ServerMsg,
+        ) {
             let hello = self.rd.read_msg::<ClientMsg>().await.unwrap();
             assert!(matches!(hello, ClientMsg::Hello { .. }), "{hello:?}");
             let ack = ServerMsg::HelloAck {
@@ -1265,6 +1419,8 @@ mod session_tests {
                 session: SessionInfo {
                     headless: false,
                     output: "test".into(),
+                    window: window.map(str::to_owned),
+                    window_id,
                 },
                 outputs: Vec::new(),
                 features: features(),
@@ -1317,6 +1473,23 @@ mod session_tests {
         F: FnOnce(FakeServer) -> Fut,
         Fut: Future<Output = ()>,
     {
+        run_session(false, server)
+    }
+
+    /// The same for a session started for one remote window (`--window`).
+    fn with_window_session<F, Fut>(server: F) -> anyhow::Result<()>
+    where
+        F: FnOnce(FakeServer) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        run_session(true, server)
+    }
+
+    fn run_session<F, Fut>(window: bool, server: F) -> anyhow::Result<()>
+    where
+        F: FnOnce(FakeServer) -> Fut,
+        Fut: Future<Output = ()>,
+    {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1329,15 +1502,15 @@ mod session_tests {
             let (status_tx, status_rx) = std::sync::mpsc::channel();
             let (input_tx, input_rx) = unbounded_channel();
             let (keymap_tx, keymap_rx) = tokio::sync::watch::channel("keymap".to_string());
-            let mut worker = tokio::task::spawn_local(session(
-                crd,
-                cwr,
-                VideoMode::Cpu,
-                frames_tx,
-                status_tx,
-                input_rx,
-                keymap_rx,
-            ));
+            let ui = Ui {
+                video: VideoMode::Cpu,
+                frames: frames_tx,
+                status: status_tx,
+                input: input_rx,
+                keymap: keymap_rx,
+                window,
+            };
+            let mut worker = tokio::task::spawn_local(session(crd, cwr, ui));
             let server = server(FakeServer {
                 rd: Framed::new(srd),
                 wr: Framed::new(swr),
@@ -1382,6 +1555,133 @@ mod session_tests {
 
     fn connected(s: &Status) -> bool {
         matches!(s, Status::Connected { .. })
+    }
+
+    fn window_gone() -> ServerMsg {
+        ServerMsg::error(ERROR_NO_WINDOW, "The window 0xabc closed")
+    }
+
+    #[test]
+    fn an_output_session_takes_nothing_window_only_from_the_server() {
+        let ended = with_session(|mut server| async move {
+            server
+                .handshake_for(
+                    Some("not asked for"),
+                    Some(0x18000010),
+                    config((1920, 1080), (1920, 1080)),
+                )
+                .await;
+            let seen = server.statuses_until(connected).await;
+            assert!(matches!(
+                seen.last(),
+                Some(Status::Connected {
+                    window: None,
+                    window_id: None,
+                    ..
+                })
+            ));
+            let locked = ServerMsg::SessionLocked { locked: true };
+            server.wr.write_msg(&locked).await.unwrap();
+            server.wr.write_msg(&window_gone()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        // The error is final, like any in its range, but closes no window.
+        let e = ended.expect_err("an incompatible error ends the session");
+        assert!(e.downcast_ref::<Incompatible>().is_some(), "{e:?}");
+        let ended = with_session(|mut server| async move {
+            let hello = server.rd.read_msg::<ClientMsg>().await.unwrap();
+            assert!(matches!(hello, ClientMsg::Hello { .. }), "{hello:?}");
+            server.wr.write_msg(&window_gone()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let e = ended.expect_err("an incompatible error ends the session");
+        assert!(e.downcast_ref::<Incompatible>().is_some(), "{e:?}");
+    }
+
+    #[test]
+    fn a_window_session_follows_its_window() {
+        let ended = with_window_session(|mut server| async move {
+            server
+                .handshake_for(
+                    Some("notes - nvim"),
+                    Some(0x18000010),
+                    config((1920, 1080), (1920, 1080)),
+                )
+                .await;
+            let seen = server.statuses_until(connected).await;
+            let Some(Status::Connected {
+                window, window_id, ..
+            }) = seen.last()
+            else {
+                unreachable!()
+            };
+            assert_eq!(window.as_deref(), Some("notes - nvim"));
+            assert_eq!(*window_id, Some(0x18000010));
+            // It pings the server, to tell when the remote goes quiet.
+            server.expect(|m| matches!(m, ClientMsg::Ping { .. })).await;
+            let locked = ServerMsg::SessionLocked { locked: true };
+            server.wr.write_msg(&locked).await.unwrap();
+            server
+                .statuses_until(|s| matches!(s, Status::Locked(true)))
+                .await;
+            server.wr.write_msg(&window_gone()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let e = ended.expect_err("a closed window ends the session");
+        assert!(
+            matches!(e.downcast_ref(), Some(WindowGone { closed: true, .. })),
+            "{e:?}"
+        );
+        // Before the stream starts, the window was not there to begin with.
+        let ended = with_window_session(|mut server| async move {
+            let hello = server.rd.read_msg::<ClientMsg>().await.unwrap();
+            assert!(matches!(hello, ClientMsg::Hello { .. }), "{hello:?}");
+            server.wr.write_msg(&window_gone()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let e = ended.expect_err("a missing window ends the session");
+        assert!(
+            matches!(e.downcast_ref(), Some(WindowGone { closed: false, .. })),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_refused_command_line_stops_a_window_session_for_good() {
+        use std::os::unix::process::ExitStatusExt;
+        let exited = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+        assert!(refused_arguments(exited(2)));
+        // The server failed, ssh failed, no such program, killed.
+        for status in [exited(1), exited(255), exited(127), exited(0)] {
+            assert!(!refused_arguments(status));
+        }
+        assert!(!refused_arguments(std::process::ExitStatus::from_raw(9)));
+    }
+
+    #[test]
+    fn any_bytes_from_the_server_count_as_hearing_from_it() {
+        use tokio::io::AsyncWriteExt;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mut server, client) = tokio::io::duplex(64);
+            let at = Rc::new(Cell::new(tokio::time::Instant::now()));
+            let connected = at.get();
+            let mut reader = Framed::new(Heard {
+                inner: client,
+                at: at.clone(),
+            });
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            // The start of a frame header: no message for a long while yet.
+            server.write_all(&[0, 0]).await.unwrap();
+            let read = reader.read_msg::<ServerMsg>();
+            assert!(tokio::time::timeout(Duration::from_millis(50), read)
+                .await
+                .is_err());
+            assert!(at.get() >= connected + Duration::from_millis(5));
+        });
     }
 
     #[test]

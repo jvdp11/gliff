@@ -16,7 +16,7 @@ use calloop::channel::Sender;
 
 pub use clipboard::{Clipboard, ClipboardEvent, ClipboardSink};
 pub use hypr_wl::{OutputInfo, Target};
-pub use keymap::{key_name, keymap_from_names, KeymapNames};
+pub use keymap::{key_name, keymap_from_names, super_keys, KeySet, KeymapNames, KEY_MAX};
 pub use keymap_watch::{watch_keymap, KeymapSink};
 
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +95,9 @@ pub enum InputCmd {
         width: u32,
         height: u32,
     },
+    /// Bind the pointer to another output, by name; absolute motion is in
+    /// its logical space from then on. Follow with `SetExtent`.
+    BindOutput(String),
     ReleaseAll,
     Stop,
 }

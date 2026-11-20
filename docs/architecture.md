@@ -49,9 +49,9 @@ video, cursor and pongs flow server→client.
 |---|---|---|
 | `gliff-proto` | wire messages, framing header, CPU reference for colour and the AVC444 split/recombine | none |
 | `gliff-transport` | `Framed` length-prefixed IO with out-of-band payloads (`write_vectored`), the clipboard transfer engine and file spool, ssh spawn | none |
-| `hypr-ipc` | Hyprland control socket (instance discovery, outputs, options) | none |
+| `hypr-ipc` | Hyprland control socket (instance discovery, outputs, windows, options) | none |
 | `hypr-wl` | shared Wayland plumbing (connect, globals, output/seat tracking, calloop runner) | none |
-| `hypr-capture` | output + cursor capture into GBM dmabufs on a calloop thread | none |
+| `hypr-capture` | output or window capture, and cursor capture, into GBM dmabufs on a calloop thread | none |
 | `hypr-input` | virtual keyboard (xkb state) + virtual pointer + clipboard bridge (mime types and pipes) on calloop threads | none |
 | `gliff-va` | libva display, H.264 encode/decode contexts on driver-owned surfaces, dmabuf export, the H.264 header parser and writer | yes, libva calls through committed bindgen output |
 | `gliff-vk` | Vulkan device, dmabuf import/export, split/recombine compute, the pipeline that hands surfaces to `gliff-va` | yes, Vulkan API calls |
@@ -258,6 +258,85 @@ Every crate with `unsafe` documents the safety requirements at each block.
   notification with a progress bar and a Cancel action over
   `org.freedesktop.Notifications`. Cancel drops the fetch, which sends
   `Abort`. A failed paste is always reported, however short.
+
+## Window sessions
+
+`gliff --window <address> user@host` serves one window instead of an output
+(`gliff-server/src/window/`). The window is not moved, resized or
+re-tiled; the session ends when it closes.
+
+- **Capture.** The source is the window itself:
+  `ext-image-copy-capture-v1` on an
+  `ext-foreign-toplevel-image-capture-source`, for the toplevel whose
+  `ext-foreign-toplevel-list-v1` identifier is the `stableId` that `hyprctl
+  clients` reports for the address. Frames are the window's own size and
+  follow it as it resizes; encode, transport and the client's fitting are
+  the output path's. A window capture has no cursor session (Hyprland 0.57
+  crashes on one whose window has closed), so the client shows its own
+  pointer over the picture.
+
+- **The input gate.** Input for an output goes straight to the input
+  thread; input for a window passes `Gate` first, which is free of threads
+  and IPC and unit-tested. The virtual pointer works in monitor
+  coordinates, so the gate clamps each pointer position to the window's
+  rectangle and moves it onto the window's monitor, and puts the pointer
+  there before every click and scroll. Input passes only while the window
+  is shown and has keyboard focus and the session is not locked, pointer
+  motion included: the remote has one pointer, and moving it over another
+  window could give that window focus. Until then a press, a scroll or a
+  key is held, the server asks Hyprland to focus the window (which shows
+  its workspace on its own monitor), and the held input is replayed in
+  order once the window takes input; input that has waited more than a
+  second is dropped instead of arriving late. When the window stops taking
+  input, every key and button that was sent down is released. Super, and
+  anything pressed with it, is not sent: those are the remote compositor's
+  shortcuts, and act on its desktop rather than on the window. Whether a
+  key is Super is decided from the live state of the session's keyboard,
+  so in whatever layout and level it is in; on a keymap change the keys
+  that are down are released first.
+
+- **What the gate guarantees.** Input is sent only while the compositor
+  reports the window focused and shown and the session unlocked, aimed
+  inside the rectangle it reports for the window. A reading of the lock
+  state or of the window's place that fails is never taken for a good one:
+  no input passes until the next good reading. Only a Hyprland without the
+  `locked` request counts as unlocked. The gate does not know what is
+  drawn: a floating window, a layer surface or a notification over the
+  window gets a click made on it, and a layer surface that takes the
+  keyboard gets the keys while the window is still reported as active.
+  Focus and place are read from the compositor, not delivered with the
+  input, so input sent just after either changed can follow the old state.
+  The client reaches the server over ssh as the same user, who can run
+  `hyprctl` or `gliff-server` without `--window` there; the gate keeps
+  input from landing outside the window by accident, and is not a boundary
+  against the person connecting.
+
+- **The watch.** A thread follows the window, keeping the blocking IPC off
+  the session's runtime, and carries out the gate's focus requests. It is
+  driven by Hyprland's event socket: it reads the window's place, monitor
+  and focus after each event that can change them, re-reads the lock state
+  every 200 ms, and does a full reading at least once a second for the
+  changes that send no event. A move to another monitor re-binds the
+  virtual pointer to that monitor. A window that is gone, or an address
+  whose `stableId` has changed (Hyprland gives a closed window's address
+  to a later one), ends the session with error 5. If the watch itself ends
+  unexpectedly, as when the event socket closes, the session ends too
+  rather than let input through unchecked.
+
+- **Protocol.** `SessionInfo` carries two optional fields, which older
+  peers read as absent: `window`, the window's title, and `window_id`,
+  Hyprland's stable id for it, a number. A client that reconnects passes
+  the id back as `--window-id`, and the server refuses with error 5 when
+  another window has the address now. Three error codes in the
+  incompatible range, so that no client retries: 5 (`ERROR_NO_WINDOW`) for
+  an address with no open window, or not the window the client was shown,
+  sent also when the window closes mid-session; 6 (`ERROR_NO_WINDOW_IDS`)
+  for a Hyprland that reports no `stableId`; and 7
+  (`ERROR_NO_WINDOW_CAPTURE`) for a compositor that cannot capture single
+  windows. `ServerMsg::SessionLocked` tells the client when the remote
+  session is locked or unlocked, and is sent only to a client that lists
+  the `session-locked` feature. A client honours these fields and the
+  message only in a session it started with `--window`.
 
 ## Measurements
 

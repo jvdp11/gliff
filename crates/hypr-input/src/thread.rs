@@ -47,8 +47,13 @@ struct State {
     /// for good), while a freshly created binding on the same output works.
     ptr_mgr: ZwlrVirtualPointerManagerV1,
     wl_seat: WlSeat,
-    /// The output `pointer` is bound to.
+    /// The output `pointer` is bound to. `None` after a `BindOutput` to an
+    /// output this thread does not know: pointer input is then dropped
+    /// rather than sent to the old output.
     bound: Option<WlOutput>,
+    /// The name of that unknown output, which is bound once the compositor
+    /// announces it.
+    awaited: Option<String>,
     /// Rebind trigger and motion extent; see [`Binding`].
     binding: Binding,
     keys: KeyState,
@@ -145,6 +150,7 @@ fn run(
         ptr_mgr,
         wl_seat: seat_proxy.clone(),
         bound: None,
+        awaited: None,
         binding: Binding::new((1, 1, 1, 0), (1, 1)),
         keys,
         pressed_keys: BTreeSet::new(),
@@ -253,18 +259,32 @@ impl State {
     /// while a freshly created binding on the same output works. Re-bind
     /// whenever the physical mode, scale or transform changed.
     fn on_output_done(&mut self, output: &WlOutput) {
-        if self.bound.as_ref() != Some(output) {
-            return;
-        }
         let Some((_, info)) = self.outputs.list.iter().find(|(o, _)| o == output) else {
             return;
         };
+        if self.awaited.as_deref() == Some(info.name.as_str()) {
+            let name = info.name.clone();
+            return self.bind_output(&name);
+        }
+        if self.bound.as_ref() != Some(output) {
+            return;
+        }
         let mode = (info.width, info.height, info.scale, info.transform);
         // A mode and scale can change together without changing logical size.
         // Keep motion extent with the server, which knows fractional scales.
         if !self.binding.on_done(mode) {
             return;
         }
+        self.rebind(output);
+        tracing::info!(
+            mode = ?mode,
+            extent = ?self.binding.extent,
+            "bound output mode changed; virtual pointer re-bound"
+        );
+    }
+
+    /// A fresh virtual pointer bound to `output`, replacing the current one.
+    fn rebind(&mut self, output: &WlOutput) {
         let bound = self.ptr_mgr.create_virtual_pointer_with_output(
             Some(&self.wl_seat),
             Some(output),
@@ -279,12 +299,41 @@ impl State {
             self.pointer.button(t, b, wl_pointer::ButtonState::Pressed);
         }
         self.pointer.frame();
+        self.bound = Some(output.clone());
         let _ = self.conn.flush();
-        tracing::info!(
-            mode = ?mode,
-            extent = ?self.binding.extent,
-            "bound output mode changed; virtual pointer re-bound"
+    }
+
+    /// Move the pointer binding to the output called `name`. An output this
+    /// thread does not know yet (just plugged in) leaves the pointer
+    /// unbound, so its input is dropped instead of reaching the old output,
+    /// until the compositor announces it.
+    fn bind_output(&mut self, name: &str) {
+        let Some((output, info)) = self.outputs.get(name).cloned() else {
+            tracing::warn!(output = %name, "no such output yet; dropping pointer input");
+            let t = now_ms();
+            for b in std::mem::take(&mut self.pressed_buttons) {
+                self.pointer.button(t, b, wl_pointer::ButtonState::Released);
+            }
+            self.pointer.frame();
+            self.bound = None;
+            self.awaited = Some(name.to_owned());
+            return;
+        };
+        // The `SetExtent` that follows a `BindOutput` has already arrived
+        // for an output that was waited for.
+        let extent = match self.awaited.take() {
+            Some(awaited) if awaited == name => self.binding.extent,
+            _ => info.logical_size(),
+        };
+        if self.bound.as_ref() == Some(&output) {
+            return;
+        }
+        self.binding = Binding::new(
+            (info.width, info.height, info.scale, info.transform),
+            extent,
         );
+        self.rebind(&output);
+        tracing::info!(output = %name, "virtual pointer bound to another output");
     }
 }
 
@@ -295,6 +344,8 @@ impl LoopState for State {
         self.destroy_retired_keyboards();
         let t = now_ms();
         match cmd {
+            InputCmd::Motion { .. } | InputCmd::Button { .. } | InputCmd::Axis { .. }
+                if self.bound.is_none() => {}
             InputCmd::Key { code, pressed } => {
                 if pressed {
                     self.pressed_keys.insert(code);
@@ -388,6 +439,7 @@ impl LoopState for State {
                 Err(e) => self.emit(InputEvent::Error(e.to_string())),
             },
             InputCmd::SetExtent { width, height } => self.binding.set_extent(width, height),
+            InputCmd::BindOutput(name) => self.bind_output(&name),
             InputCmd::ReleaseAll => self.release_all(),
             InputCmd::Stop => self.stop(),
         }
@@ -405,13 +457,16 @@ impl LoopState for State {
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
     fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: wayland_client::protocol::wl_registry::Event,
+        s: &mut Self,
+        registry: &WlRegistry,
+        e: wayland_client::protocol::wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        // An output plugged in after the start, which a `BindOutput` may be
+        // waiting for, or one unplugged.
+        s.outputs.on_global(registry, &e, qh);
     }
 }
 
@@ -497,9 +552,10 @@ mod tests {
         keys
     }
 
-    #[test]
-    fn held_keys_move_to_the_replacement_keyboard() {
-        let (socket, mut peer) = UnixStream::pair().unwrap();
+    /// A `State` on one end of a socket pair, the other end of which records
+    /// its requests.
+    fn state_on_a_socket() -> (State, UnixStream, WlRegistry) {
+        let (socket, peer) = UnixStream::pair().unwrap();
         peer.set_nonblocking(true).unwrap();
         let conn = Connection::from_socket(socket).unwrap();
         let registry_queue = conn.new_event_queue::<Registry>();
@@ -510,8 +566,7 @@ mod tests {
         let seat_proxy: WlSeat = registry.bind(2, 1, &qh, ());
         let ptr_mgr: ZwlrVirtualPointerManagerV1 = registry.bind(3, 2, &qh, ());
         let keyboard = kb_mgr.create_virtual_keyboard(&seat_proxy, &qh, ());
-        let old_id = keyboard.id().protocol_id();
-        let mut state = State {
+        let state = State {
             sink: Box::new(|_| {}),
             conn: conn.clone(),
             outputs: Outputs::default(),
@@ -528,9 +583,18 @@ mod tests {
             ptr_mgr,
             wl_seat: seat_proxy.clone(),
             bound: None,
+            awaited: None,
             binding: Binding::new((1, 1, 1, 0), (1, 1)),
             quit: false,
         };
+        (state, peer, registry)
+    }
+
+    #[test]
+    fn held_keys_move_to_the_replacement_keyboard() {
+        let (mut state, mut peer, _registry) = state_on_a_socket();
+        let conn = state.conn.clone();
+        let old_id = state.keyboard.id().protocol_id();
         state.upload_keymap().unwrap();
         state.on_cmd(InputCmd::Key {
             code: 42,
@@ -575,6 +639,53 @@ mod tests {
         conn.flush().unwrap();
         assert!(key_requests(&mut peer).is_empty());
         assert!(state.retired.is_empty());
+    }
+
+    #[test]
+    fn an_output_asked_for_before_it_is_known_is_bound_when_it_appears() {
+        use wayland_client::protocol::wl_registry::Event;
+        let (mut state, _peer, registry) = state_on_a_socket();
+        let qh = state.qh.clone();
+        // The compositor announces an output and describes it.
+        let plug_in = |state: &mut State, global| {
+            let announced = Event::Global {
+                name: global,
+                interface: "wl_output".into(),
+                version: 4,
+            };
+            state.outputs.on_global(&registry, &announced, &qh);
+            let (output, info) = state.outputs.list.last_mut().unwrap();
+            info.name = "DP-9".into();
+            (info.width, info.height, info.scale) = (2560, 1440, 1);
+            let output = output.clone();
+            state.on_output_done(&output);
+            output
+        };
+        state.on_cmd(InputCmd::BindOutput("DP-9".into()));
+        state.on_cmd(InputCmd::SetExtent {
+            width: SERVER.0,
+            height: SERVER.1,
+        });
+        assert!(state.bound.is_none());
+        let first = plug_in(&mut state, 4);
+        assert_eq!(state.bound, Some(first.clone()));
+        assert_eq!(state.awaited, None);
+        // The extent is the one the server sent while the output was awaited.
+        assert_eq!(state.binding.extent, SERVER);
+        assert_eq!(state.binding.mode, (2560, 1440, 1, 0));
+        // A later burst for the same output only checks its mode.
+        state.on_output_done(&first);
+        assert_eq!(state.bound, Some(first.clone()));
+        // Unplugged and plugged in again, it is another output of the same
+        // name: the one that is gone is not found by it.
+        let removed = Event::GlobalRemove { name: 4 };
+        state.outputs.on_global(&registry, &removed, &qh);
+        assert!(state.outputs.get("DP-9").is_none());
+        state.on_cmd(InputCmd::BindOutput("DP-9".into()));
+        assert!(state.bound.is_none());
+        let second = plug_in(&mut state, 7);
+        assert_ne!(first, second);
+        assert_eq!(state.bound, Some(second));
     }
 
     // 2560x1440 at scale 1.25 has a logical size of 2048x1152, which only
